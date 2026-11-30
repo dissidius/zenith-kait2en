@@ -1222,6 +1222,19 @@ namespace nvhttp {
       // change the active displays.
       display_device::configure_display(config::video, *launch_session);
 
+#ifdef __linux__
+      // A retained VDD may have been removed by an external display change.
+      // Never silently resume against the physical desktop instead.
+      if (proc::proc.uses_zenith_vdd() && config::video.encoder == "v4l2m2m" &&
+          display_device::map_output_name("").empty()) {
+        BOOST_LOG(error) << "Cannot resume: retained virtual display is unavailable; quit the session and relaunch"sv;
+        tree.put("root.resume", 0);
+        tree.put("root.<xmlattr>.status_code", 503);
+        tree.put("root.<xmlattr>.status_message", "Virtual display is unavailable; quit and relaunch");
+        return;
+      }
+#endif
+
       // Probe encoders again before streaming to ensure our chosen
       // encoder matches the active GPU (which could have changed
       // due to hotplugging, driver crash, primary monitor change,
