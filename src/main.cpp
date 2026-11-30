@@ -485,5 +485,5 @@ int main(int argc, char *argv[]) {
 #endif
 
   // The RTSP thread has been joined, so its result is safe to read.
-  return rtsp_ok ? lifetime::desired_exit_code : 1;
+  return rtsp_ok ? lifetime::desired_exit_code.load() : 1;
 }
