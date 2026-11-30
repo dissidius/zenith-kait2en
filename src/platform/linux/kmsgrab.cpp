@@ -2016,6 +2016,10 @@ namespace platf {
 
         sleep_overshoot_logger.reset();
 
+        const bool measure = config::video.zenith_pipeline_stats;
+        auto stats_start = std::chrono::steady_clock::now();
+        std::uint64_t captures = 0, timeouts = 0;
+
         while (true) {
           if (vblank_pacing) {
             if (wait_vblank()) {
@@ -2042,6 +2046,22 @@ namespace platf {
 
           std::shared_ptr<platf::img_t> img_out;
           auto status = snapshot(pull_free_image_cb, img_out, 1000ms, *cursor);
+          if (measure) {
+            if (status == capture_e::ok) {
+              ++captures;
+            } else if (status == capture_e::timeout) {
+              ++timeouts;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const auto elapsed = std::chrono::duration<double>(now - stats_start).count();
+            if (elapsed >= 5.0) {
+              BOOST_LOG(info) << "Pipeline KMS VRAM: "sv << elapsed << "s; successful snapshots/s="sv
+                              << captures / elapsed << ", timeouts="sv << timeouts
+                              << ", pacing="sv << (vblank_pacing ? "vblank"sv : "timer"sv);
+              stats_start = now;
+              captures = timeouts = 0;
+            }
+          }
           switch (status) {
             case platf::capture_e::reinit:
             case platf::capture_e::error:

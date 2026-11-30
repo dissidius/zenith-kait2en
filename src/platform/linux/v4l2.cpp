@@ -4,7 +4,9 @@
  */
 
 // standard includes
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <drm_fourcc.h>
 #include <linux/videodev2.h>
 #include <sys/ioctl.h>
@@ -17,6 +19,8 @@ extern "C" {
 
 // local includes
 #include "graphics.h"
+#include "src/config.h"
+#include "src/utility.h"
 #include "v4l2.h"
 #include "v4l2_wrapper.h"
 
@@ -232,6 +236,36 @@ namespace v4l2 {
      * @return 0 on success, or -1 if buffer selection, loading, or conversion fails.
      */
     int convert_helper(const std::function<int(egl::sws_t &, egl::display_t &)> &load) {
+      const bool measure = config::video.zenith_pipeline_stats;
+      const auto started = std::chrono::steady_clock::now();
+      bool converted = false;
+      auto report = util::fail_guard([&]() {
+        if (!measure) {
+          return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (conversion_start == std::chrono::steady_clock::time_point {}) {
+          conversion_start = started;
+        }
+        const auto ms = std::chrono::duration<double, std::milli>(now - started).count();
+        ++conversion_attempts;
+        if (!converted) {
+          ++conversion_failures;
+        }
+        conversion_total_ms += ms;
+        conversion_max_ms = std::max(conversion_max_ms, ms);
+        const auto elapsed = std::chrono::duration<double>(now - conversion_start).count();
+        if (elapsed >= 5.0) {
+          BOOST_LOG(info) << "Pipeline V4L2/EGL: " << elapsed << "s; successful conversions/s="
+                          << (conversion_attempts - conversion_failures) / elapsed
+                          << ", failures=" << conversion_failures
+                          << ", mean CPU-side ms=" << conversion_total_ms / conversion_attempts
+                          << ", max CPU-side ms=" << conversion_max_ms;
+          conversion_start = now;
+          conversion_attempts = conversion_failures = 0;
+          conversion_total_ms = conversion_max_ms = 0;
+        }
+      });
       const int frame_idx = get_free_frame();
       if (frame_idx < 0) {
         return -1;
@@ -240,6 +274,7 @@ namespace v4l2 {
         return -1;
       }
       current_output_frame_idx = frame_idx;
+      converted = true;
       return 0;
     }
 
@@ -346,6 +381,9 @@ namespace v4l2 {
     int height;  ///< Input image height in pixels.
 
     int current_output_frame_idx;  ///< Output-buffer index populated by the most recent conversion.
+    std::chrono::steady_clock::time_point conversion_start {};
+    std::uint64_t conversion_attempts {}, conversion_failures {};
+    double conversion_total_ms {}, conversion_max_ms {};
   };
 
   /**

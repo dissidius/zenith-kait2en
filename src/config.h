@@ -202,6 +202,7 @@ namespace config {
     double minimum_fps_target;  ///< Lowest framerate that will be used when streaming. Range 0-1000, 0 = half of client's requested framerate.
     double max_fps_target;  ///< Zenith: highest framerate that will be streamed. Range 0-1000, 0 = no cap, honour the client's request.
     bool zenith_vdd_keep_on_disconnect;  ///< Retain the virtual display and app for an ordinary disconnect (Linux).
+    bool zenith_pipeline_stats;  ///< Periodic capture and encoding diagnostics.
   };
 
   /**

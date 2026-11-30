@@ -702,7 +702,8 @@ namespace config {
     0,  // max_bitrate
     0,  // minimum_fps_target (0 = framerate)
     0,  // max_fps_target (0 = no cap, honour the client's requested framerate)
-    false  // zenith_vdd_keep_on_disconnect
+    false,  // zenith_vdd_keep_on_disconnect
+    false  // zenith_pipeline_stats
   };
 
   /**
@@ -1601,6 +1602,7 @@ namespace config {
     double_between_f(vars, "minimum_fps_target", video.minimum_fps_target, {0.0, 1000.0});
     double_between_f(vars, "max_fps_target", video.max_fps_target, {0.0, 1000.0});
     bool_f(vars, "zenith_vdd_keep_on_disconnect", video.zenith_vdd_keep_on_disconnect);
+    bool_f(vars, "zenith_pipeline_stats", video.zenith_pipeline_stats);
 
     path_f(vars, "pkey", nvhttp.pkey);
     path_f(vars, "cert", nvhttp.cert);

@@ -450,6 +450,7 @@ namespace video {
       inject = other.inject;
       packets_needed_cnt = other.packets_needed_cnt;
       packets_needed = std::move(other.packets_needed);
+      pipeline_stats = {};
 
       return *this;
     }
@@ -532,6 +533,11 @@ namespace video {
 
     uint8_t packets_needed_cnt;  ///< Number of encoder packets still required to complete the first IDR frame.
     std::vector<std::unique_ptr<video::packet_raw_avcodec>> packets_needed;  ///< First-IDR packets held until the frame is complete.
+    struct {
+      std::chrono::steady_clock::time_point start {};
+      std::uint64_t submissions {}, packets {}, key_submissions {}, key_packets {}, older_packets {};
+      double send_ms {}, drain_ms {};
+    } pipeline_stats;
   };
 
   /**
@@ -1910,8 +1916,45 @@ namespace video {
     auto &sps = session.sps;
     auto &vps = session.vps;
 
+    // Count FFmpeg submission and output separately: hardware encoders are
+    // asynchronous. Packet rate is not necessarily distinct video-frame rate.
+    const bool measure = config::video.zenith_pipeline_stats;
+    auto &stats = session.pipeline_stats;
+    const auto started = std::chrono::steady_clock::now();
+    if (measure && stats.start == std::chrono::steady_clock::time_point {}) {
+      stats.start = started;
+    }
+    auto after_send = started;
+    auto report = util::fail_guard([&]() {
+      if (!measure) {
+        return;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      stats.drain_ms += std::chrono::duration<double, std::milli>(now - after_send).count();
+      const auto elapsed = std::chrono::duration<double>(now - stats.start).count();
+      if (elapsed >= 5.0) {
+        BOOST_LOG(info) << "Pipeline AVCodec: "sv << elapsed << "s; submissions/s="sv
+                        << stats.submissions / elapsed << ", packets/s="sv << stats.packets / elapsed
+                        << ", key submissions="sv << stats.key_submissions << ", key packets="sv << stats.key_packets
+                        << ", older-PTS packets="sv << stats.older_packets
+                        << ", send ms total="sv << stats.send_ms << ", drain ms total="sv << stats.drain_ms;
+        stats = {};
+        stats.start = now;
+      }
+    });
+
     // send the frame to the encoder
     auto ret = session.device->send_frame(ctx.get());
+    if (measure) {
+      after_send = std::chrono::steady_clock::now();
+      stats.send_ms += std::chrono::duration<double, std::milli>(after_send - started).count();
+      if (ret >= 0) {
+        ++stats.submissions;
+        if (frame->flags & AV_FRAME_FLAG_KEY) {
+          ++stats.key_submissions;
+        }
+      }
+    }
     if (ret < 0) {
       char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
       BOOST_LOG(error) << "Could not send a frame for encoding: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, ret);
@@ -1938,12 +1981,25 @@ namespace video {
         continue;
       }
 
-      if (av_packet->flags & AV_PKT_FLAG_KEY) {
-        BOOST_LOG(debug) << "Frame "sv << frame_nr << ": IDR Keyframe (AV_FRAME_FLAG_KEY)"sv;
+      const bool key_packet = (av_packet->flags & AV_PKT_FLAG_KEY) != 0;
+      if (measure) {
+        ++stats.packets;
+        if (key_packet) {
+          ++stats.key_packets;
+        }
+        if (av_packet->pts != AV_NOPTS_VALUE && av_packet->pts < frame_nr) {
+          ++stats.older_packets;
+        }
+      }
+      if (key_packet) {
+        BOOST_LOG(debug) << "Packet PTS "sv << av_packet->pts << ": keyframe (AV_PKT_FLAG_KEY)"sv;
       }
 
-      if ((frame->flags & AV_FRAME_FLAG_KEY) && !(av_packet->flags & AV_PKT_FLAG_KEY)) {
-        BOOST_LOG(error) << "Encoder did not produce IDR frame when requested!"sv;
+      // The packet may describe an earlier submitted frame. Only compare the
+      // key request to a packet with the same PTS; older packets are not proof
+      // of a failed request. This is a diagnostic correction, not IDR pacing.
+      if (av_packet->pts == frame_nr && (frame->flags & AV_FRAME_FLAG_KEY) && !key_packet) {
+        BOOST_LOG(error) << "Encoder returned a non-key packet for the requested keyframe PTS "sv << frame_nr;
       }
 
       if (session.inject) {
@@ -3621,6 +3677,10 @@ namespace video {
     BOOST_LOG(info);
 
     auto &encoder = *chosen_encoder;
+    if (!config::video.encoder.empty() && encoder.name != config::video.encoder) {
+      BOOST_LOG(warning) << "Configured encoder ["sv << config::video.encoder
+                         << "] unavailable; using fallback ["sv << encoder.name << ']' ;
+    }
 
     last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION);
     last_encoder_probe_supported_yuv444_for_codec[0] = encoder.h264[encoder_t::PASSED] &&
