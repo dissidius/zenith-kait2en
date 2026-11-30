@@ -21,6 +21,7 @@
 // local includes
 #include "cuda.h"
 #include "graphics.h"
+#include "kms_plane.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -1474,7 +1475,14 @@ namespace platf {
         plane_t plane = drmModeGetPlane(card.fd.el, plane_id);
         frame_timestamp = std::chrono::steady_clock::now();
 
-        if (!plane) {
+        // Backport Sunshine #5885. A missing plane is also treated as empty.
+        const auto now = std::chrono::steady_clock::now();
+        if (empty_plane_timer.update(plane && plane->fb_id != 0, now)) {
+          BOOST_LOG(info) << "Reinitializing capture: plane ["sv << plane_id << "] has had no framebuffer for "sv
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(empty_plane_timer.empty_for(now)).count() << "ms"sv;
+          return capture_e::reinit;
+        }
+        if (!plane || !plane->fb_id) {
           return capture_e::timeout;
         }
         auto fb = card.fb(plane.get());
@@ -1640,6 +1648,8 @@ namespace platf {
       int img_height;  ///< Img height.
       int img_offset_x;  ///< Img offset x.
       int img_offset_y;  ///< Img offset y.
+
+      kms::empty_plane_timer_t empty_plane_timer {250ms};  ///< Reinitialize when the captured plane stays empty.
 
       int plane_id;  ///< Plane ID.
       int crtc_id;  ///< Crtc ID.
