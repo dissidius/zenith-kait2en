@@ -1295,7 +1295,12 @@ namespace egl {
 
   void sws_t::load_vram(img_descriptor_t &img, int offset_x, int offset_y, int texture, bool is_yuv444) {
     // When only a sub-part of the image must be encoded...
-    const bool copy = offset_x || offset_y || img.sd.width != in_width || img.sd.height != in_height;
+    // A fullscreen KMS plane may be scaled by scanout hardware (e.g. a
+    // 1536x960 client surface on a 3072x1920 output). Sample its full texture
+    // using normalized coordinates instead of copying an oversized rectangle.
+    // The existing cursor pass scales it to display dimensions when needed.
+    const bool copy = !img.kms_fullscreen_source &&
+                      (offset_x || offset_y || img.sd.width != in_width || img.sd.height != in_height);
     if (copy) {
       auto framebuf = gl::frame_buf_t::make(1);
       framebuf.bind(&texture, &texture + 1);

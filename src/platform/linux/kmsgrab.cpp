@@ -1458,7 +1458,10 @@ namespace platf {
        * @param frame_timestamp Output timestamp assigned to the captured frame.
        * @return Capture status after refreshing framebuffer and cursor state.
        */
-      inline capture_e refresh(file_t *file, egl::surface_descriptor_t *sd, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp) {
+      inline capture_e refresh(file_t *file, egl::surface_descriptor_t *sd, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp, bool *fullscreen_source = nullptr) {
+        if (fullscreen_source) {
+          *fullscreen_source = false;
+        }
         // Check for a change in HDR metadata
         if (connector_id) {
           auto connector_props = card.connector_props(*connector_id);
@@ -1471,6 +1474,9 @@ namespace platf {
         plane_t plane = drmModeGetPlane(card.fd.el, plane_id);
         frame_timestamp = std::chrono::steady_clock::now();
 
+        if (!plane) {
+          return capture_e::timeout;
+        }
         auto fb = card.fb(plane.get());
         if (!fb) {
           // This can happen if the display is being reconfigured while streaming
@@ -1510,11 +1516,47 @@ namespace platf {
         sd->modifier = fb->modifier;
         sd->fourcc = fb->pixel_format;
 
-        if (
-          fb->width != img_width ||
-          fb->height != img_height
-        ) {
-          return capture_e::reinit;
+        const bool geometry_changed = fb->width != img_width || fb->height != img_height;
+        // Restrict the fast path to the V4L2/EGL VRAM pipeline. Do not infer
+        // plane geometry from desktop scale, framebuffer size or a connector
+        // name. DRM SRC_* coordinates are unsigned 16.16 fixed point.
+        if (fullscreen_source && mem_type == mem_type_e::v4l2 &&
+            (geometry_changed || fb->width != width || fb->height != height)) {
+          crtc_t crtc = drmModeGetCrtc(card.fd.el, crtc_id);
+          if (crtc && crtc->mode_valid && plane->crtc_id == crtc_id &&
+              crtc->width == width && crtc->height == height) {
+            auto props = card.plane_props(plane_id);
+            auto value = [&](std::string_view name) {
+              return card.prop_value_by_name(props, name);
+            };
+            auto rotation = value("rotation"sv);
+            *fullscreen_source =
+              value("FB_ID"sv) == plane->fb_id &&
+              value("CRTC_ID"sv) == plane->crtc_id &&
+              value("SRC_X"sv) == 0 && value("SRC_Y"sv) == 0 &&
+              value("SRC_W"sv) == (static_cast<std::uint64_t>(fb->width) << 16) &&
+              value("SRC_H"sv) == (static_cast<std::uint64_t>(fb->height) << 16) &&
+              value("CRTC_X"sv) == 0 && value("CRTC_Y"sv) == 0 &&
+              value("CRTC_W"sv) == static_cast<std::uint64_t>(width) &&
+              value("CRTC_H"sv) == static_cast<std::uint64_t>(height) &&
+              (!rotation || *rotation == DRM_MODE_ROTATE_0);
+          }
+        }
+
+        if (geometry_changed) {
+          if (fullscreen_source && *fullscreen_source) {
+            BOOST_LOG(info) << "KMS fullscreen source resized from "sv
+                            << img_width << 'x' << img_height << " to "sv
+                            << fb->width << 'x' << fb->height
+                            << "; retaining "sv << width << 'x' << height << " capture geometry"sv;
+            img_width = fb->width;
+            img_height = fb->height;
+          } else {
+            BOOST_LOG(info) << "KMS framebuffer geometry changed from "sv
+                            << img_width << 'x' << img_height << " to "sv
+                            << fb->width << 'x' << fb->height << "; reinitializing capture"sv;
+            return capture_e::reinit;
+          }
         }
 
         update_cursor();
@@ -2041,7 +2083,7 @@ namespace platf {
         auto img = (egl::img_descriptor_t *) img_out.get();
         img->reset();
 
-        auto status = refresh(fb_fd, &img->sd, img->frame_timestamp);
+        auto status = refresh(fb_fd, &img->sd, img->frame_timestamp, &img->kms_fullscreen_source);
         if (status != capture_e::ok) {
           return status;
         }

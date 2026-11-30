@@ -645,6 +645,7 @@ namespace egl {
     }
 
     surface_descriptor_t sd;  ///< DMA-BUF surface descriptor for the captured image.
+    bool kms_fullscreen_source {false};  ///< KMS verified that the entire source texture covers the output.
 
     // Increment sequence when new rgb_t needs to be created
     std::uint64_t sequence;  ///< Monotonic value used to detect when GL resources must be recreated.
