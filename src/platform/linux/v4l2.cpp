@@ -118,6 +118,7 @@ namespace v4l2 {
           return -1;
       }
 
+      BOOST_LOG(info) << "V4L2 allocated input/output-queue buffers: "sv << num_buffers;
       // Export the V4L2 output buffers
       output_frames.reserve(num_buffers);
       for (int i = 0; i < num_buffers; i++) {
@@ -185,22 +186,69 @@ namespace v4l2 {
 
       // If the output buffer selected by the most recent conversion is still in use,
       // find a free one and copy the converted frame into it.
+      const bool measure = config::video.zenith_pipeline_stats;
+      const auto started = std::chrono::steady_clock::now();
+      int result = -1;
+      auto report = util::fail_guard([&]() {
+        if (!measure) {
+          return;
+        }
+        auto &s = submit_stats;
+        const auto now = std::chrono::steady_clock::now();
+        if (s.start == std::chrono::steady_clock::time_point {}) {
+          s.start = started;
+        }
+        ++s.calls;
+        s.failures += result < 0;
+        const auto elapsed = std::chrono::duration<double>(now - s.start).count();
+        if (elapsed >= 5.0) {
+          BOOST_LOG(info) << "Pipeline V4L2 submit: calls="sv << s.calls << ", failures="sv << s.failures
+                          << ", busy source copies="sv << s.busy_sources << ", no free buffer="sv << s.no_free
+                          << ", reclaim ms total/max="sv << s.reclaim_ms << '/' << s.reclaim_max
+                          << ", copy ms total="sv << s.copy_ms
+                          << ", avcodec send ms total/max="sv << s.codec_ms << '/' << s.codec_max;
+          s = {};
+          s.start = now;
+        }
+      });
       int real_output_frame_idx = current_output_frame_idx;
       v4l2_wrapper_sync_v4l2buf_status(&encoder_ctx);
+      if (measure) {
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        submit_stats.reclaim_ms += ms;
+        submit_stats.reclaim_max = std::max(submit_stats.reclaim_max, ms);
+      }
       if (!v4l2_wrapper_v4l2buf_available(&encoder_ctx, current_output_frame_idx)) {
+        if (measure) {
+          ++submit_stats.busy_sources;
+        }
         real_output_frame_idx = get_free_frame(false);
         if (real_output_frame_idx < 0) {
+          if (measure) {
+            ++submit_stats.no_free;
+          }
           return AVERROR(EAGAIN);
         }
-        if (convertor.copy_nv12(output_frames[real_output_frame_idx]->buf, output_frames[current_output_frame_idx]->buf)) {
+        const auto before_copy = std::chrono::steady_clock::now();
+        const auto copy_result = convertor.copy_nv12(output_frames[real_output_frame_idx]->buf, output_frames[current_output_frame_idx]->buf);
+        if (measure) {
+          submit_stats.copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before_copy).count();
+        }
+        if (copy_result) {
           BOOST_LOG(error) << "Failed to copy converted frame to a new output buffer"sv;
           return AVERROR(EIO);
         }
       }
 
       v4l2_wrapper_set_current_buffer_index(&encoder_ctx, real_output_frame_idx);
-
-      return avcodec_send_frame(ctx, frame);
+      const auto before_codec = std::chrono::steady_clock::now();
+      result = avcodec_send_frame(ctx, frame);
+      if (measure) {
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before_codec).count();
+        submit_stats.codec_ms += ms;
+        submit_stats.codec_max = std::max(submit_stats.codec_max, ms);
+      }
+      return result;
     }
 
   protected:
@@ -384,6 +432,11 @@ namespace v4l2 {
     std::chrono::steady_clock::time_point conversion_start {};
     std::uint64_t conversion_attempts {}, conversion_failures {};
     double conversion_total_ms {}, conversion_max_ms {};
+    struct {
+      std::chrono::steady_clock::time_point start {};
+      std::uint64_t calls {}, failures {}, busy_sources {}, no_free {};
+      double reclaim_ms {}, reclaim_max {}, copy_ms {}, codec_ms {}, codec_max {};
+    } submit_stats;
   };
 
   /**

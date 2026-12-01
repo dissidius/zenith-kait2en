@@ -31,6 +31,7 @@ extern "C" {
 #include "sync.h"
 #include "video.h"
 #include "video/v4l2_pacing.h"
+#include "video/async_frame_tracker.h"
 
 #ifdef _WIN32
 extern "C" {
@@ -452,6 +453,7 @@ namespace video {
       packets_needed_cnt = other.packets_needed_cnt;
       packets_needed = std::move(other.packets_needed);
       pipeline_stats = {};
+      async_frames = {};
 
       return *this;
     }
@@ -538,7 +540,11 @@ namespace video {
       std::chrono::steady_clock::time_point start {};
       std::uint64_t submissions {}, packets {}, key_submissions {}, key_packets {}, older_packets {};
       double send_ms {}, drain_ms {};
+      std::uint64_t matched {}, unmatched {}, evicted {}, matched_key_requests {}, matched_key_packets {};
+      std::size_t outstanding_peak {};
+      double packet_ms {}, packet_max_ms {};
     } pipeline_stats;
+    async_frame_tracker_t async_frames;
   };
 
   /**
@@ -1920,6 +1926,9 @@ namespace video {
     // Count FFmpeg submission and output separately: hardware encoders are
     // asynchronous. Packet rate is not necessarily distinct video-frame rate.
     const bool measure = config::video.zenith_pipeline_stats;
+    const bool track_async = measure && ctx->codec && ctx->codec->name &&
+                             std::string_view(ctx->codec->name).ends_with("_v4l2m2m");
+    const bool key_requested = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
     auto &stats = session.pipeline_stats;
     const auto started = std::chrono::steady_clock::now();
     if (measure && stats.start == std::chrono::steady_clock::time_point {}) {
@@ -1939,6 +1948,17 @@ namespace video {
                         << ", key submissions="sv << stats.key_submissions << ", key packets="sv << stats.key_packets
                         << ", older-PTS packets="sv << stats.older_packets
                         << ", send ms total="sv << stats.send_ms << ", drain ms total="sv << stats.drain_ms;
+        if (track_async) {
+          BOOST_LOG(info) << "Pipeline V4L2 PTS: matched="sv << stats.matched
+                          << ", unmatched packets="sv << stats.unmatched
+                          << ", evicted submissions="sv << stats.evicted
+                          << ", outstanding="sv << session.async_frames.outstanding()
+                          << ", peak outstanding="sv << stats.outstanding_peak
+                          << ", matched key requests="sv << stats.matched_key_requests
+                          << ", matching key packets="sv << stats.matched_key_packets
+                          << ", mean submit-to-packet ms="sv << (stats.matched ? stats.packet_ms / stats.matched : 0.0)
+                          << ", max submit-to-packet ms="sv << stats.packet_max_ms;
+        }
         stats = {};
         stats.start = now;
       }
@@ -1951,8 +1971,12 @@ namespace video {
       stats.send_ms += std::chrono::duration<double, std::milli>(after_send - started).count();
       if (ret >= 0) {
         ++stats.submissions;
-        if (frame->flags & AV_FRAME_FLAG_KEY) {
+        if (key_requested) {
           ++stats.key_submissions;
+        }
+        if (track_async) {
+          stats.evicted += session.async_frames.submit({frame_nr, key_requested, started});
+          stats.outstanding_peak = std::max(stats.outstanding_peak, session.async_frames.outstanding());
         }
       }
     }
@@ -1990,6 +2014,21 @@ namespace video {
         }
         if (av_packet->pts != AV_NOPTS_VALUE && av_packet->pts < frame_nr) {
           ++stats.older_packets;
+        }
+      }
+      if (track_async) {
+        auto submitted = av_packet->pts == AV_NOPTS_VALUE ? std::nullopt : session.async_frames.match(av_packet->pts);
+        if (submitted) {
+          ++stats.matched;
+          const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submitted->submitted).count();
+          stats.packet_ms += ms;
+          stats.packet_max_ms = std::max(stats.packet_max_ms, ms);
+          if (submitted->key_requested) {
+            ++stats.matched_key_requests;
+            stats.matched_key_packets += key_packet;
+          }
+        } else {
+          ++stats.unmatched;
         }
       }
       if (key_packet) {
@@ -2597,8 +2636,7 @@ namespace video {
 
     const bool paced_v4l2 = config::video.zenith_v4l2_pacing &&
                             encoder.name == "v4l2m2m"sv && config.framerate > 0;
-    v4l2_pacing_t pacing {std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-      std::chrono::duration<double>(1.0 / std::max(1, static_cast<int>(config.framerate))))};
+    v4l2_pacing_t pacing {config.framerate > 0 ? capture_frame_interval(config) : std::chrono::nanoseconds {0}};
     if (paced_v4l2) {
       BOOST_LOG(info) << "V4L2 recovery pacing enabled: target "sv << config.framerate
                       << "fps, keyframe request interval 100ms"sv;
