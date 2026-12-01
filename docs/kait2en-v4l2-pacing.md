@@ -1,0 +1,9 @@
+# Experimental V4L2 submission pacing
+
+The bfd73ad hardware test confirmed fullscreen scaling works, but some five-second windows show capture close to 60 snapshots/s, more than 60 encoder submissions/s, large cumulative send time and much lower packet output. The existing parallel encode loop skips its capture wait on keyframe demand, potentially repeatedly submitting stale images.
+
+Set zenith_v4l2_pacing = enabled to test the new per-session policy. It applies only to the selected v4l2m2m encoder in the parallel encode loop. The default is disabled for A/B testing. The first frame requests a keyframe; subsequent recovery demand is coalesced and retained until at least 100 ms after the previous forced request. Reference-frame invalidation requests also enter this path, since V4L2 does not advertise that capability. All submissions use the normal image wait (or existing static-image timeout) and a minimum interval based on the negotiated frame rate. The schedule does not catch up after a slow submission. Other encoders are unchanged.
+
+This does not guarantee 60 delivered FPS. Strict start-to-start pacing can slightly reduce actual submission rate due to scheduling jitter. The 100 ms recovery interval is an experimental conservative choice; the first request is immediate, and later requests are not silently discarded. The patch does not change FFmpeg buffers, packetization, kernel drivers or virtual display cleanup.
+
+Compare the same game scene, codec, bitrate, network and Moonlight client with the option off and on. Save Pipeline KMS VRAM, Pipeline V4L2/EGL and Pipeline AVCodec logs, and the client performance overlay. Check startup, recovery after real packet loss, input latency, static content, and disconnect/resume. If the stream fails to recover or throughput regresses, set the option disabled and restart after saving progress. 

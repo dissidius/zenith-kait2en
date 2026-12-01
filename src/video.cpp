@@ -30,6 +30,7 @@ extern "C" {
 #include "platform/common.h"
 #include "sync.h"
 #include "video.h"
+#include "video/v4l2_pacing.h"
 
 #ifdef _WIN32
 extern "C" {
@@ -2594,18 +2595,36 @@ namespace video {
       }
     }
 
+    const bool paced_v4l2 = config::video.zenith_v4l2_pacing &&
+                            encoder.name == "v4l2m2m"sv && config.framerate > 0;
+    v4l2_pacing_t pacing {std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(1.0 / std::max(1, static_cast<int>(config.framerate))))};
+    if (paced_v4l2) {
+      BOOST_LOG(info) << "V4L2 recovery pacing enabled: target "sv << config.framerate
+                      << "fps, keyframe request interval 100ms"sv;
+    }
+
     while (true) {
       bool requested_idr_frame = false;
 
       while (invalidate_ref_frames_events->peek()) {
         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
-          session->invalidate_ref_frames(frames->first, frames->second);
+          if (paced_v4l2) {
+            // This encoder does not support reference-frame invalidation.
+            pacing.request_keyframe();
+          } else {
+            session->invalidate_ref_frames(frames->first, frames->second);
+          }
         }
       }
 
       if (idr_events->peek()) {
-        requested_idr_frame = true;
         idr_events->pop();
+        if (paced_v4l2) {
+          pacing.request_keyframe();
+        } else {
+          requested_idr_frame = true;
+        }
       }
 
       if (requested_idr_frame) {
@@ -2614,8 +2633,9 @@ namespace video {
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
-      // Encode at a minimum FPS to avoid image quality issues with static content
-      if (!requested_idr_frame || images->peek()) {
+      // V4L2 recovery demand must not bypass the normal capture wait. Static
+      // content still gets a repeated frame on the existing minimum-FPS timeout.
+      if (paced_v4l2 || !requested_idr_frame || images->peek()) {
         if (auto img = images->pop(max_frametime)) {
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
@@ -2624,6 +2644,15 @@ namespace video {
           }
         } else if (!images->running()) {
           break;
+        }
+      }
+
+      if (paced_v4l2) {
+        if (auto deadline = pacing.next_submission()) {
+          std::this_thread::sleep_until(*deadline);
+        }
+        if (pacing.take_keyframe(std::chrono::steady_clock::now())) {
+          session->request_idr_frame();
         }
       }
 
@@ -2641,6 +2670,9 @@ namespace video {
         break;
       }
 
+      if (paced_v4l2) {
+        pacing.mark_submission(std::chrono::steady_clock::now());
+      }
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;
