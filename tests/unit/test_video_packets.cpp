@@ -128,3 +128,22 @@ TEST_F(FirstIdrPacketTest, CopiesPropertiesFromTheFinalPacket) {
   EXPECT_EQ(remaining, 0);
   EXPECT_TRUE(cached.empty());
 }
+
+TEST_F(FirstIdrPacketTest, DetachesPacketPayloadAndPreservesMetadata) {
+  auto packet = make_packet({11, 22, 33});
+  ASSERT_NE(packet, nullptr);
+  auto *original = av_buffer_ref(packet->av_packet->buf);
+  ASSERT_NE(original, nullptr);
+  auto *original_data = packet->av_packet->data;
+  packet->av_packet->pts = 42;
+  packet->av_packet->dts = 41;
+  packet->av_packet->flags = AV_PKT_FLAG_KEY;
+  ASSERT_EQ(video::detach_v4l2_packet(packet->av_packet), 0);
+  EXPECT_NE(packet->av_packet->data, original_data);
+  EXPECT_EQ(av_buffer_get_ref_count(original), 1);
+  EXPECT_EQ(packet->av_packet->pts, 42);
+  EXPECT_EQ(packet->av_packet->dts, 41);
+  EXPECT_EQ(packet->av_packet->flags, AV_PKT_FLAG_KEY);
+  EXPECT_EQ((std::vector<uint8_t> {packet->data(), packet->data() + packet->data_size()}), (std::vector<uint8_t> {11, 22, 33}));
+  av_buffer_unref(&original);
+}

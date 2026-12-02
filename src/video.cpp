@@ -6,6 +6,8 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <filesystem>
+#include <fstream>
 #include <list>
 #include <thread>
 
@@ -1859,6 +1861,30 @@ namespace video {
     }
   }
 
+  // V4L2 capture packets can retain a reference to a driver-owned buffer.
+  // Copy the compressed payload before it enters the asynchronous transport queue
+  // (or the initial IDR collector), then release the original reference promptly.
+  int detach_v4l2_packet(AVPacket *packet) {
+    packet_raw_avcodec detached;
+    if (!detached.av_packet) {
+      return AVERROR(ENOMEM);
+    }
+    int ret = av_new_packet(detached.av_packet, packet->size);
+    if (ret < 0) {
+      return ret;
+    }
+    if (packet->size > 0) {
+      memcpy(detached.av_packet->data, packet->data, packet->size);
+    }
+    ret = av_packet_copy_props(detached.av_packet, packet);
+    if (ret < 0) {
+      return ret;
+    }
+    av_packet_unref(packet);
+    av_packet_move_ref(packet, detached.av_packet);
+    return 0;
+  }
+
   int collect_first_idr_packet(uint8_t &packets_needed_cnt, std::vector<std::unique_ptr<packet_raw_avcodec>> &packets_needed, std::unique_ptr<packet_raw_avcodec> &packet) {
     if (!packets_needed_cnt) {
       return 0;
@@ -2001,6 +2027,14 @@ namespace video {
         return 0;
       } else if (ret < 0) {
         return ret;
+      }
+
+      if (track_async && config::video.zenith_v4l2_detach_packets) {
+        const auto detach_status = detach_v4l2_packet(av_packet);
+        if (detach_status < 0) {
+          BOOST_LOG(error) << "Could not detach V4L2 capture packet from driver buffer: " << detach_status;
+          return detach_status;
+        }
       }
 
       const int collection_status = collect_first_idr_packet(session.packets_needed_cnt, session.packets_needed, packet);
@@ -2441,6 +2475,15 @@ namespace video {
 
       // Allow the encoding device a final opportunity to set/unset or override any options
       encode_device->init_codec_options(ctx.get(), &options);
+      if (encoder.name == "v4l2m2m"sv && config::video.zenith_v4l2_capture_buffers > 0) {
+        const auto count = std::max(4, config::video.zenith_v4l2_capture_buffers);
+        if (ctx->priv_data && av_opt_find(ctx->priv_data, "num_capture_buffers", nullptr, 0, 0)) {
+          av_dict_set_int(&options, "num_capture_buffers", count, 0);
+          BOOST_LOG(info) << "V4L2 requested capture buffers: " << count;
+        } else {
+          BOOST_LOG(warning) << "V4L2 codec does not expose num_capture_buffers; using codec default";
+        }
+      }
 
       if (auto status = avcodec_open2(ctx.get(), codec, &options)) {
         char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
@@ -3577,6 +3620,26 @@ namespace video {
     return probe_missing_display;
   }
 
+#ifdef __linux__
+  // The device node can change after a Sidecar USB reattachment.
+  // Query the kernel's current device names instead of hardcoding /dev/videoN.
+  static bool t2_sidecar_present() {
+    std::error_code ec;
+    const std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator it("/sys/class/video4linux", ec); !ec && it != end; it.increment(ec)) {
+      std::ifstream name(it->path() / "name");
+      std::string value;
+      if (std::getline(name, value) && value == "Apple T2 Sidecar Encoder") {
+        if (std::filesystem::exists(std::filesystem::path("/dev") / it->path().filename(), ec) && !ec) {
+          return true;
+        }
+        ec.clear();
+      }
+    }
+    return false;
+  }
+#endif
+
   int probe_encoders() {
     if (!allow_encoder_probing()) {
       // Error already logged
@@ -3586,7 +3649,8 @@ namespace video {
     auto encoder_list = encoders;
 
     // If we already have a good encoder, check to see if another probe is required
-    if (chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration()) {
+    if (chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration() &&
+        !(config::video.encoder == "v4l2m2m" && chosen_encoder->name != "v4l2m2m"sv)) {
       return 0;
     }
 
@@ -3639,7 +3703,31 @@ namespace video {
 
         if (encoder->name == config::video.encoder) {
           // Remove the encoder from the list entirely if it fails validation
-          if (!validate_encoder(*encoder, previous_encoder && previous_encoder != encoder)) {
+          bool valid = false;
+#ifdef __linux__
+          const bool had_sidecar = encoder->name == "v4l2m2m"sv && t2_sidecar_present();
+#endif
+          valid = validate_encoder(*encoder, previous_encoder && previous_encoder != encoder);
+#ifdef __linux__
+          // A disappearing Sidecar is distinct from an unsupported codec or
+          // missing display. Give its USB function time to reattach before fallback.
+          if (!valid && !probe_missing_display && had_sidecar && !t2_sidecar_present()) {
+            BOOST_LOG(warning) << "Apple T2 Sidecar disappeared during encoder validation; waiting up to 5 seconds for reattachment";
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (std::chrono::steady_clock::now() < deadline) {
+              std::this_thread::sleep_for(250ms);
+              if (t2_sidecar_present()) {
+                BOOST_LOG(info) << "Apple T2 Sidecar reattached; retrying encoder validation";
+                valid = validate_encoder(*encoder, false);
+                break;
+              }
+            }
+            if (!valid) {
+              BOOST_LOG(warning) << "Apple T2 Sidecar recovery unsuccessful; continuing encoder fallback";
+            }
+          }
+#endif
+          if (!valid) {
             pos = encoder_list.erase(pos);
             break;
           }

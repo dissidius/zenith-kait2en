@@ -511,6 +511,9 @@ namespace video {
    * @param packet Current packet, consumed when cached; the completed packet retains its properties.
    * @return 0 to process the passed-through or merged packet, 1 to continue receiving after caching, or a negative value on error.
    */
+  /** @brief Copy a compressed packet into owned storage and release the original buffer. */
+  int detach_v4l2_packet(AVPacket *packet);
+
   int collect_first_idr_packet(uint8_t &packets_needed_cnt, std::vector<std::unique_ptr<packet_raw_avcodec>> &packets_needed, std::unique_ptr<packet_raw_avcodec> &packet);
 
   /**

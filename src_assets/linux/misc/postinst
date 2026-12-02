@@ -57,32 +57,7 @@ if [ -e /sys/devices/evdi/add ]; then
   chmod 0666 /sys/devices/evdi/add || true
 fi
 
-# Start Zenith automatically in every user's graphical session so a fresh
-# install streams without anyone hunting for a service to enable.
-#
-# Find the unit rather than name it. The unit is called after the project FQDN,
-# which the rename changed from app-dev.lizardbyte.app.Sunshine.service to
-# app-io.github.jacksonpate.Zenith.service — and a hardcoded name that no longer
-# exists fails silently here, so the service this block exists to enable was
-# never enabled at all. The install still succeeds and the user finds a host
-# that does not come up until they go looking for it.
-if command -v systemctl >/dev/null 2>&1; then
-  zenith_unit=""
-  for dir in /usr/lib/systemd/user /lib/systemd/user ; do
-    [ -d "$dir" ] || continue
-    for candidate in "$dir"/app-*Zenith.service "$dir"/app-*Sunshine.service ; do
-      if [ -e "$candidate" ] ; then
-        zenith_unit=$(basename "$candidate")
-        break 2
-      fi
-    done
-  done
-
-  if [ -z "$zenith_unit" ] ; then
-    echo "warning: no Zenith user unit found; not enabling anything."
-  else
-    echo "Enabling Zenith user service for all users ($zenith_unit)."
-    systemctl --global enable "$zenith_unit" 2>/dev/null \
-      || echo "warning: could not enable $zenith_unit globally."
-  fi
-fi
+# Do not enable the service globally on fresh installations or upgrades.
+# Preserve each user's explicit service choice and any administrator policy.
+echo "Zenith autostart is opt-in per user. To enable, run as that user:"
+echo "  systemctl --user enable --now app-io.github.jacksonpate.Zenith.service"

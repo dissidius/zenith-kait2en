@@ -205,6 +205,8 @@ namespace config {
     bool zenith_pipeline_stats;  ///< Periodic capture and encoding diagnostics.
     bool zenith_v4l2_pacing;  ///< Experimental V4L2 recovery coalescing and frame submission pacing.
     int zenith_v4l2_keyframe_interval_ms;  ///< Minimum forced-keyframe interval when V4L2 pacing is enabled (100-1000 ms).
+    bool zenith_v4l2_detach_packets;  ///< Copy compressed V4L2 packets before transport to release driver capture buffers.
+    int zenith_v4l2_capture_buffers;  ///< Optional capture queue size; zero uses codec default.
   };
 
   /**

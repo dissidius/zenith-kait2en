@@ -9,3 +9,28 @@ This does not guarantee 60 delivered FPS. Strict start-to-start pacing can sligh
 Compare the same game scene, codec, bitrate, network and Moonlight client with the option off and on. Save Pipeline KMS VRAM, Pipeline V4L2/EGL and Pipeline AVCodec logs, and the client performance overlay. Check startup, recovery after real packet loss, input latency, static content, and disconnect/resume. If the stream fails to recover or throughput regresses, set the option disabled and restart after saving progress. 
 
 Set zenith_v4l2_keyframe_interval_ms = 250 to test a longer cooldown. Accepted values are 100–1000 ms; the default is 100 ms. This applies only when zenith_v4l2_pacing is enabled and V4L2 is selected. Compare 100, 250 and 500 ms with the same workload; a longer cooldown may slow recovery after genuine packet loss. Intel VAAPI and other encoders do not use this setting.
+
+## Follow-up: capture-buffer lifetime and Sidecar recovery
+
+The default keyframe cooldown is 500 ms when experimental pacing is enabled.
+The explicit user setting still overrides the default.
+
+- `zenith_v4l2_detach_packets = enabled` (default): copy compressed V4L2
+  packets before the first-IDR collector or transport queue can retain a
+  hardware capture buffer. Disable for A/B testing. Non-V4L2 encoders are unchanged.
+- `zenith_v4l2_capture_buffers = 0` (default): retain the codec's original
+  capture queue size. Values 4–64 request an explicit count where FFmpeg exposes
+  the option; 1–3 are clamped to 4. This is an experimental tuning knob, not a
+  substitute for promptly releasing encoded buffers.
+- When the requested V4L2 encoder fails validation and the previously visible
+  Apple T2 Sidecar device has disappeared, wait up to five seconds for its
+  dynamic device node to reappear, then retry validation once before fallback.
+  This covers the observed USB reattachment during validation, not all possible
+  runtime encoder failures. A successful fallback is explicitly logged.
+- The package installer no longer globally enables the user service. Existing
+  per-user enablement and administrator policy are preserved.
+
+Validate on real hardware at 1080p60 with both codecs; compare the buffer
+exhaustion warnings, PTS correlations, output rate, and latency before changing
+the capture buffer count. The display restoration/independent-game shutdown
+issue is separate and is not modified by this revision.
