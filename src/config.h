@@ -204,6 +204,7 @@ namespace config {
     bool zenith_vdd_keep_on_disconnect;  ///< Retain the virtual display and app for an ordinary disconnect (Linux).
     bool zenith_pipeline_stats;  ///< Periodic capture and encoding diagnostics.
     bool zenith_v4l2_pacing;  ///< Experimental V4L2 recovery coalescing and frame submission pacing.
+    int zenith_v4l2_keyframe_interval_ms;  ///< Minimum forced-keyframe interval when V4L2 pacing is enabled (100-1000 ms).
   };
 
   /**

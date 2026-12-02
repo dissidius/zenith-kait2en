@@ -1,6 +1,6 @@
 /**
  * @file src/video/async_frame_tracker.h
- * @brief Bounded diagnostic correlation of asynchronous codec submissions and packets.
+ * @brief Bounded capture timestamp and diagnostic correlation of asynchronous codec submissions and packets.
  */
 #pragma once
 
@@ -19,6 +19,7 @@ namespace video {
       std::int64_t pts;
       bool key_requested;
       clock::time_point submitted;
+      std::optional<clock::time_point> capture_timestamp {};
     };
 
     static constexpr std::size_t capacity = 256;

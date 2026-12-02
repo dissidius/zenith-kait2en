@@ -704,7 +704,8 @@ namespace config {
     0,  // max_fps_target (0 = no cap, honour the client's requested framerate)
     false,  // zenith_vdd_keep_on_disconnect
     false,  // zenith_pipeline_stats
-    false  // zenith_v4l2_pacing
+    false,  // zenith_v4l2_pacing
+    100  // zenith_v4l2_keyframe_interval_ms
   };
 
   /**
@@ -1605,6 +1606,7 @@ namespace config {
     bool_f(vars, "zenith_vdd_keep_on_disconnect", video.zenith_vdd_keep_on_disconnect);
     bool_f(vars, "zenith_pipeline_stats", video.zenith_pipeline_stats);
     bool_f(vars, "zenith_v4l2_pacing", video.zenith_v4l2_pacing);
+    int_between_f(vars, "zenith_v4l2_keyframe_interval_ms", video.zenith_v4l2_keyframe_interval_ms, {100, 1000});
 
     path_f(vars, "pkey", nvhttp.pkey);
     path_f(vars, "cert", nvhttp.cert);

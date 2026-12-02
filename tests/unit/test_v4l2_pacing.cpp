@@ -40,3 +40,15 @@ TEST(V4L2Pacing, SlowSubmissionDoesNotCreateCatchupBurst) {
   p.mark_submission(t + 250ms);
   EXPECT_EQ(*p.next_submission(), t + 266ms);
 }
+
+TEST(V4L2Pacing, ConfigurableRecoveryIntervalsRetainPendingDemand) {
+  const auto t = video::v4l2_pacing_t::clock::time_point {};
+  for (auto interval : {100ms, 250ms, 500ms, 1000ms}) {
+    video::v4l2_pacing_t p {16ms, interval};
+    ASSERT_TRUE(p.take_keyframe(t));
+    p.request_keyframe();
+    EXPECT_FALSE(p.take_keyframe(t + interval - 1ms));
+    EXPECT_TRUE(p.take_keyframe(t + interval));
+    EXPECT_FALSE(p.take_keyframe(t + interval * 2));
+  }
+}

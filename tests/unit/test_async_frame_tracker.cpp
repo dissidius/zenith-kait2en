@@ -39,3 +39,24 @@ TEST(AsyncFrameTracker, OutstandingMemoryIsBounded) {
   EXPECT_FALSE(tracker.match(0));
   ASSERT_TRUE(tracker.match(999));
 }
+
+TEST(AsyncFrameTracker, PreservesOriginalCaptureTimeForDelayedAndRepeatedFrames) {
+  using clock = video::async_frame_tracker_t::clock;
+  using namespace std::chrono_literals;
+  video::async_frame_tracker_t tracker;
+  const auto t = clock::time_point {};
+  tracker.submit({20, true, t + 10ms, t + 1ms});
+  tracker.submit({21, false, t + 26ms, std::nullopt});
+  tracker.submit({22, false, t + 42ms, t + 33ms});
+  const auto newer = tracker.match(22);
+  ASSERT_TRUE(newer);
+  EXPECT_EQ(newer->capture_timestamp, t + 33ms);
+  const auto delayed = tracker.match(20);
+  ASSERT_TRUE(delayed);
+  EXPECT_EQ(delayed->capture_timestamp, t + 1ms);
+  EXPECT_EQ(delayed->submitted, t + 10ms);
+  const auto repeated = tracker.match(21);
+  ASSERT_TRUE(repeated);
+  EXPECT_FALSE(repeated->capture_timestamp);
+  EXPECT_FALSE(tracker.match(20));
+}

@@ -1926,7 +1926,7 @@ namespace video {
     // Count FFmpeg submission and output separately: hardware encoders are
     // asynchronous. Packet rate is not necessarily distinct video-frame rate.
     const bool measure = config::video.zenith_pipeline_stats;
-    const bool track_async = measure && ctx->codec && ctx->codec->name &&
+    const bool track_async = ctx->codec && ctx->codec->name &&
                              std::string_view(ctx->codec->name).ends_with("_v4l2m2m");
     const bool key_requested = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
     auto &stats = session.pipeline_stats;
@@ -1974,10 +1974,15 @@ namespace video {
         if (key_requested) {
           ++stats.key_submissions;
         }
-        if (track_async) {
-          stats.evicted += session.async_frames.submit({frame_nr, key_requested, started});
-          stats.outstanding_peak = std::max(stats.outstanding_peak, session.async_frames.outstanding());
-        }
+      }
+    }
+    // Track accepted V4L2 submissions even with diagnostics disabled: the
+    // packet PTS, not the latest input frame, identifies its capture time.
+    if (ret >= 0 && track_async) {
+      const bool evicted = session.async_frames.submit({frame_nr, key_requested, started, frame_timestamp});
+      if (measure) {
+        stats.evicted += evicted;
+        stats.outstanding_peak = std::max(stats.outstanding_peak, session.async_frames.outstanding());
       }
     }
     if (ret < 0) {
@@ -2016,8 +2021,11 @@ namespace video {
           ++stats.older_packets;
         }
       }
-      if (track_async) {
-        auto submitted = av_packet->pts == AV_NOPTS_VALUE ? std::nullopt : session.async_frames.match(av_packet->pts);
+      std::optional<async_frame_tracker_t::submission_t> submitted;
+      if (track_async && av_packet->pts != AV_NOPTS_VALUE) {
+        submitted = session.async_frames.match(av_packet->pts);
+      }
+      if (measure && track_async) {
         if (submitted) {
           ++stats.matched;
           const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submitted->submitted).count();
@@ -2067,7 +2075,11 @@ namespace video {
         );
       }
 
-      if (av_packet && av_packet->pts == frame_nr) {
+      if (submitted) {
+        // Preserve nullopt for repeated frames; transport retains its existing
+        // rate-control fallback for those and for unmatched or missing PTS.
+        packet->frame_timestamp = submitted->capture_timestamp;
+      } else if (av_packet && av_packet->pts == frame_nr) {
         packet->frame_timestamp = frame_timestamp;
       }
 
@@ -2636,10 +2648,11 @@ namespace video {
 
     const bool paced_v4l2 = config::video.zenith_v4l2_pacing &&
                             encoder.name == "v4l2m2m"sv && config.framerate > 0;
-    v4l2_pacing_t pacing {config.framerate > 0 ? capture_frame_interval(config) : std::chrono::nanoseconds {0}};
+    const auto key_interval = std::chrono::milliseconds {config::video.zenith_v4l2_keyframe_interval_ms};
+    v4l2_pacing_t pacing {config.framerate > 0 ? capture_frame_interval(config) : std::chrono::nanoseconds {0}, key_interval};
     if (paced_v4l2) {
       BOOST_LOG(info) << "V4L2 recovery pacing enabled: target "sv << config.framerate
-                      << "fps, keyframe request interval 100ms"sv;
+                      << "fps, keyframe request interval "sv << key_interval.count() << "ms"sv;
     }
 
     while (true) {
