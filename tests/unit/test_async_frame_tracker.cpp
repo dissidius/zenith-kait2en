@@ -60,3 +60,38 @@ TEST(AsyncFrameTracker, PreservesOriginalCaptureTimeForDelayedAndRepeatedFrames)
   EXPECT_FALSE(repeated->capture_timestamp);
   EXPECT_FALSE(tracker.match(20));
 }
+
+TEST(AsyncFrameTracker, ReportsOldOutstandingWithoutLosingDelayedTimestamp) {
+  using namespace std::chrono_literals;
+  using clock = video::async_frame_tracker_t::clock;
+  const auto t = clock::time_point {};
+  video::async_frame_tracker_t tracker;
+  tracker.submit({1, false, t, t});
+  tracker.submit({2, false, t + 900ms, t + 850ms});
+  auto age = tracker.age_summary(t + 1s, 1s);
+  EXPECT_EQ(age.overdue, 1U);
+  EXPECT_EQ(age.oldest, 1s);
+  EXPECT_EQ(tracker.outstanding(), 2U);
+  EXPECT_EQ(tracker.accepted(), 2U);
+  auto late = tracker.match(1);
+  ASSERT_TRUE(late);
+  EXPECT_EQ(late->capture_timestamp, t);
+  EXPECT_EQ(tracker.matched(), 1U);
+  EXPECT_EQ(tracker.evicted(), 0U);
+  age = tracker.age_summary(t + 1s, 1s);
+  EXPECT_EQ(age.overdue, 0U);
+  EXPECT_EQ(age.oldest, 100ms);
+}
+
+TEST(AsyncFrameTracker, LifetimeAccountingSeparatesEvictionAndOutstanding) {
+  video::async_frame_tracker_t tracker;
+  const auto t = video::async_frame_tracker_t::clock::time_point {};
+  for (std::size_t i = 0; i <= tracker.capacity; ++i) {
+    tracker.submit({static_cast<std::int64_t>(i), false, t});
+  }
+  EXPECT_EQ(tracker.evicted(), 1U);
+  EXPECT_FALSE(tracker.match(0));
+  ASSERT_TRUE(tracker.match(1));
+  EXPECT_EQ(tracker.matched(), 1U);
+  EXPECT_EQ(tracker.accepted(), tracker.matched() + tracker.evicted() + tracker.outstanding());
+}

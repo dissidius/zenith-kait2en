@@ -27,9 +27,11 @@ namespace video {
     // Return true on eviction. A missing packet is not proof of a dropped
     // frame: codec packetization can yield multiple packets or omit PTS.
     bool submit(submission_t submission) {
+      ++accepted_;
       const bool evicted = outstanding_.size() >= capacity;
       if (evicted) {
         outstanding_.pop_front();
+        ++evicted_;
       }
       outstanding_.push_back(submission);
       return evicted;
@@ -43,12 +45,36 @@ namespace video {
       }
       const auto submission = *it;
       outstanding_.erase(it);
+      ++matched_;
       return submission;
     }
 
     std::size_t outstanding() const { return outstanding_.size(); }
+    std::uint64_t accepted() const { return accepted_; }
+    std::uint64_t matched() const { return matched_; }
+    std::uint64_t evicted() const { return evicted_; }
+
+    // Diagnostic only: do not discard a timestamp just because its packet is
+    // late. Keep the bounded correlation table and report age separately.
+    struct age_summary_t {
+      std::size_t overdue {};
+      clock::duration oldest {};
+    };
+
+    age_summary_t age_summary(clock::time_point now, clock::duration threshold) const {
+      age_summary_t result;
+      for (const auto &submission : outstanding_) {
+        const auto age = now - submission.submitted;
+        result.oldest = std::max(result.oldest, age);
+        if (age >= threshold) {
+          ++result.overdue;
+        }
+      }
+      return result;
+    }
 
   private:
     std::deque<submission_t> outstanding_;
+    std::uint64_t accepted_ {}, matched_ {}, evicted_ {};
   };
 }  // namespace video

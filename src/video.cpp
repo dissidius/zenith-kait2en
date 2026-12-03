@@ -426,10 +426,45 @@ namespace video {
     avcodec_encode_session_t(avcodec_encode_session_t &&other) noexcept = default;
 
     ~avcodec_encode_session_t() {
-      // Flush any remaining frames in the encoder if the encoder started up (frame num > 0)
-      if (avcodec_ctx->frame_num > 0 && avcodec_send_frame(avcodec_ctx.get(), nullptr) == 0) {
-        packet_raw_avcodec pkt;
-        while (avcodec_receive_packet(avcodec_ctx.get(), pkt.av_packet) == 0);
+      // Account for packets from the existing shutdown drain, without sending
+      // them to a stream that has already ended. Validation sessions do not
+      // populate the async tracker, so they do not emit a streaming summary.
+      const bool report_async = config::video.zenith_pipeline_stats && async_frames.accepted() != 0;
+      std::uint64_t drain_packets = 0, drain_matched = 0, drain_unmatched = 0, drain_no_pts = 0;
+      int drain_status = AVERROR(EINVAL);
+      // Flush any remaining frames in the encoder if the encoder started up.
+      if (avcodec_ctx && avcodec_ctx->frame_num > 0) {
+        drain_status = avcodec_send_frame(avcodec_ctx.get(), nullptr);
+        if (drain_status == 0) {
+          packet_raw_avcodec pkt;
+          while ((drain_status = avcodec_receive_packet(avcodec_ctx.get(), pkt.av_packet)) == 0) {
+            if (report_async) {
+              ++drain_packets;
+              if (pkt.av_packet->pts == AV_NOPTS_VALUE) {
+                ++drain_no_pts;
+              } else if (async_frames.match(pkt.av_packet->pts)) {
+                ++drain_matched;
+              } else {
+                ++drain_unmatched;
+              }
+            }
+          }
+        }
+      }
+      if (report_async) {
+        const auto age = async_frames.age_summary(std::chrono::steady_clock::now(), 1s);
+        BOOST_LOG(info) << "Pipeline V4L2 session summary: accepted submissions="sv << async_frames.accepted()
+                        << ", matched before drain="sv << async_frames.matched() - drain_matched
+                        << ", drain packets="sv << drain_packets
+                        << ", drain matched="sv << drain_matched
+                        << ", drain unmatched PTS="sv << drain_unmatched
+                        << ", drain no PTS="sv << drain_no_pts
+                        << ", evicted submissions="sv << async_frames.evicted()
+                        << ", remaining unmatched submissions="sv << async_frames.outstanding()
+                        << ", outstanding at least 1s old="sv << age.overdue
+                        << ", oldest outstanding ms="sv << std::chrono::duration<double, std::milli>(age.oldest).count()
+                        << ", drain reached EOF="sv << (drain_status == AVERROR_EOF)
+                        << ", drain status="sv << drain_status;
       }
 
       // Order matters here because the context relies on the hwdevice still being valid
@@ -1975,6 +2010,7 @@ namespace video {
                         << ", older-PTS packets="sv << stats.older_packets
                         << ", send ms total="sv << stats.send_ms << ", drain ms total="sv << stats.drain_ms;
         if (track_async) {
+          const auto age = session.async_frames.age_summary(now, 1s);
           BOOST_LOG(info) << "Pipeline V4L2 PTS: matched="sv << stats.matched
                           << ", unmatched packets="sv << stats.unmatched
                           << ", evicted submissions="sv << stats.evicted
@@ -1983,7 +2019,12 @@ namespace video {
                           << ", matched key requests="sv << stats.matched_key_requests
                           << ", matching key packets="sv << stats.matched_key_packets
                           << ", mean submit-to-packet ms="sv << (stats.matched ? stats.packet_ms / stats.matched : 0.0)
-                          << ", max submit-to-packet ms="sv << stats.packet_max_ms;
+                          << ", max submit-to-packet ms="sv << stats.packet_max_ms
+                          << ", outstanding at least 1s old="sv << age.overdue
+                          << ", oldest outstanding ms="sv << std::chrono::duration<double, std::milli>(age.oldest).count()
+                          << ", cumulative accepted="sv << session.async_frames.accepted()
+                          << ", cumulative matched="sv << session.async_frames.matched()
+                          << ", cumulative evicted="sv << session.async_frames.evicted();
         }
         stats = {};
         stats.start = now;
@@ -3526,6 +3567,12 @@ namespace video {
     // Test HDR and YUV444 support
     {
       auto test_yuv444 = [&](auto &flag_map, auto video_format) {
+        // V4L2 does not advertise 4:4:4. Avoid recreating a KMS capture
+        // display just to reject an unsupported format.
+        if (encoder.name == "v4l2m2m"sv && (!(encoder.flags & YUV444_SUPPORT) || !flag_map[encoder_t::PASSED])) {
+          flag_map[encoder_t::YUV444] = false;
+          return;
+        }
         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 1, video_format, 0, 1};
 
         reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
@@ -3548,6 +3595,10 @@ namespace video {
       };
 
       auto test_yuv420_hdr = [&](auto &flag_map, auto video_format) {
+        if (encoder.name == "v4l2m2m"sv && !flag_map[encoder_t::PASSED]) {
+          flag_map[encoder_t::DYNAMIC_RANGE] = false;
+          return;
+        }
         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 0};
 
         reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
@@ -3568,6 +3619,10 @@ namespace video {
       };
 
       auto test_yuv444_hdr = [&](auto &flag_map, auto video_format) {
+        if (encoder.name == "v4l2m2m"sv && (!(encoder.flags & YUV444_SUPPORT) || !flag_map[encoder_t::PASSED])) {
+          flag_map[encoder_t::DYNAMIC_RANGE_YUV444] = false;
+          return;
+        }
         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 1};
 
         reset_display(disp, encoder.platform_formats->dev_type, output_name, config);

@@ -34,3 +34,26 @@ Validate on real hardware at 1080p60 with both codecs; compare the buffer
 exhaustion warnings, PTS correlations, output rate, and latency before changing
 the capture buffer count. The display restoration/independent-game shutdown
 issue is separate and is not modified by this revision.
+
+## Follow-up: lifecycle accounting and cheaper V4L2 capability probing
+
+This revision keeps the tested 500 ms recovery cooldown, packet detachment
+and default capture buffer allocation unchanged. Five-second PTS reports
+include cumulative accepted/matched/evicted submissions, count of outstanding
+records at least one second old, and age of the oldest outstanding record.
+Age is descriptive only; no timestamp expires early. The existing shutdown
+drain is accounted separately (matched, unmatched, no PTS, EOF/error status).
+The session summary describes correlation records, not proven dropped frames;
+drained packets are not sent to an ended stream. An unsuccessful drain cannot
+establish that all remaining submissions were lost.
+
+Skip V4L2 capture-display resets for formats already known to be unsupported
+(4:4:4 or a codec that failed/was not tested). Retain actual H.264/HEVC
+validation, real HEVC 10-bit capability probe, display-change revalidation and
+existing USB recovery. Other encoders' probe logic is unchanged. No adaptive
+cooldown, active-stream device reset or game-preserving Quit behavior change
+in this revision; those need independent validation.
+
+Test repeated HEVC/H.264 reconnects with both headless and extend, compare
+the count of capture resets, and collect session summary lines after the
+client disconnects. Do not infer packet loss from a pending PTS record alone.
