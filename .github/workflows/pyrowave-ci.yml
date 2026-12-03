@@ -1,0 +1,38 @@
+name: PyroWave V1 hardware baseline
+on:
+  push:
+    branches: [feature/pyrowave]
+    paths:
+      - 'tools/pyrowave/**'
+      - 'docs/kait2en-pyrowave.md'
+      - '.github/workflows/pyrowave-ci.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pyrowave-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: fedora:45
+    timeout-minutes: 35
+    steps:
+      - name: Install build dependencies
+        run: dnf install -y git cmake ninja-build gcc-c++ make python3 vulkan-headers vulkan-loader-devel tar gzip findutils coreutils
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile pinned codec and hardware tools
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$(pwd)"
+          bash tools/pyrowave/build-v1.sh
+      - name: Upload isolated benchmark bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: zenith-pyrowave-v1-fedora45-x86_64
+          path: |
+            build-pyrowave-v1/zenith-pyrowave-v1-fedora45-x86_64.tar.gz
+            build-pyrowave-v1/zenith-pyrowave-v1-fedora45-x86_64.tar.gz.sha256
+          if-no-files-found: error
