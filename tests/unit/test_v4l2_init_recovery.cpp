@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "src/video/v4l2_init_recovery.h"
+#include "src/video/t2_sidecar_identity.h"
 
 using recovery_t = video::v4l2_init_recovery_t;
 using namespace std::chrono_literals;
@@ -41,4 +42,19 @@ TEST(V4L2InitRecovery, TimesOutEvenIfDeviceNeverReturns) {
   EXPECT_EQ(recovery.poll(t + 4999ms, false), recovery_t::decision::wait);
   EXPECT_EQ(recovery.poll(t + 5s, true), recovery_t::decision::stop);
   EXPECT_EQ(recovery.attempts(), 0U);
+}
+
+TEST(T2SidecarIdentity, MatchesActualKernelIdentity) {
+  EXPECT_TRUE(video::is_t2_sidecar_identity("t2-sidecar", "t2-sidecar"));
+  EXPECT_TRUE(video::is_t2_sidecar_identity("t2-sidecar", ""));
+  EXPECT_TRUE(video::is_t2_sidecar_identity("Apple T2 Sidecar Encoder", "t2-sidecar"));
+  EXPECT_TRUE(video::is_t2_sidecar_identity("Apple T2 Sidecar Encoder", ""));
+  EXPECT_TRUE(video::is_t2_sidecar_identity("", "t2-sidecar"));
+}
+TEST(T2SidecarIdentity, RejectsOtherDevicesAndConflictingDriver) {
+  EXPECT_FALSE(video::is_t2_sidecar_identity("apple-ave-enc", ""));
+  EXPECT_FALSE(video::is_t2_sidecar_identity("FaceTime HD Camera (Built-in): ", "uvcvideo"));
+  EXPECT_FALSE(video::is_t2_sidecar_identity("t2-sidecar", "uvcvideo"));
+  EXPECT_FALSE(video::is_t2_sidecar_identity("t2-sidecar-other", ""));
+  EXPECT_FALSE(video::is_t2_sidecar_identity("", ""));
 }

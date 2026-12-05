@@ -93,3 +93,15 @@ Hardware validation: repeated codec switches at native 720p/1080p; collect
 Zenith and kernel journals, confirm the SDR-only log when enabled, and
 inspect recovery logs if a natural detach occurs. Do not deliberately reset
 the T2 USB device during gameplay.
+
+### Sidecar identity correction (kernel 7.3.6)
+
+The sysfs name is t2-sidecar, while V4L2 QUERYCAP reports Apple T2 Sidecar
+Encoder. Prefer the bound t2-sidecar driver, falling back to exact sysfs
+names; require the dynamic device node to exist. Reject a conflicting
+driver, apple-ave-enc and UVC cameras. Log the first detection once per
+process. The previous name mismatch prevented both recovery and opt-in
+SDR-only probing from activating. Hardware enumeration confirms NV12 only.
+Recovery timing and all other encoder settings remain unchanged.
+Identity regression cases cover positive and negative matches; hardware
+reattachment still needs validation.

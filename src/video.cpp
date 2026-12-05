@@ -35,6 +35,7 @@ extern "C" {
 #include "video/v4l2_pacing.h"
 #include "video/async_frame_tracker.h"
 #include "video/v4l2_init_recovery.h"
+#include "video/t2_sidecar_identity.h"
 
 #ifdef _WIN32
 extern "C" {
@@ -55,14 +56,29 @@ namespace video {
     std::error_code ec;
     const std::filesystem::directory_iterator end;
     for (std::filesystem::directory_iterator it("/sys/class/video4linux", ec); !ec && it != end; it.increment(ec)) {
-      std::ifstream name(it->path() / "name");
+      const auto entry = it->path();
+      if (entry.filename().string().rfind("video", 0) != 0) {
+        continue;
+      }
+      std::ifstream name(entry / "name");
       std::string value;
-      if (std::getline(name, value) && value == "Apple T2 Sidecar Encoder") {
-        if (std::filesystem::exists(std::filesystem::path("/dev") / it->path().filename(), ec) && !ec) {
-          t2_sidecar_seen.store(true);
-          return true;
+      std::getline(name, value);
+
+      // sysfs name is "t2-sidecar"; QUERYCAP reports a different card name.
+      std::error_code driver_ec;
+      const auto driver_link = std::filesystem::read_symlink(entry / "device" / "driver", driver_ec);
+      const auto driver_name = driver_ec ? std::string {} : driver_link.filename().string();
+      if (!is_t2_sidecar_identity(value, driver_name)) {
+        continue;
+      }
+      std::error_code node_ec;
+      const auto node = std::filesystem::path("/dev") / entry.filename();
+      if (std::filesystem::exists(node, node_ec) && !node_ec) {
+        if (!t2_sidecar_seen.exchange(true)) {
+          BOOST_LOG(info) << "Apple T2 Sidecar detected: " << node.string()
+                          << " (sysfs name: " << value << ", driver: " << driver_name << ")";
         }
-        ec.clear();
+        return true;
       }
     }
     return false;
@@ -3678,6 +3694,10 @@ namespace video {
       };
 
       auto test_yuv420_hdr = [&](auto &flag_map, auto video_format) {
+        if (encoder.name == "v4l2m2m"sv && !flag_map[encoder_t::PASSED]) {
+          flag_map[encoder_t::DYNAMIC_RANGE] = false;
+          return;
+        }
 #ifdef __linux__
         if (encoder.name == "v4l2m2m"sv && config::video.encoder == "v4l2m2m"sv &&
             config::video.zenith_v4l2_sidecar_sdr_only && t2_sidecar_present()) {
@@ -3686,10 +3706,6 @@ namespace video {
           return;
         }
 #endif
-        if (encoder.name == "v4l2m2m"sv && !flag_map[encoder_t::PASSED]) {
-          flag_map[encoder_t::DYNAMIC_RANGE] = false;
-          return;
-        }
         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 0};
 
         reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
