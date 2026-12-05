@@ -57,3 +57,39 @@ in this revision; those need independent validation.
 Test repeated HEVC/H.264 reconnects with both headless and extend, compare
 the count of capture resets, and collect session summary lines after the
 client disconnects. Do not infer packet loss from a pending PTS record alone.
+
+## Follow-up: bounded Sidecar stream initialization recovery
+
+The December 5 hardware benchmark recorded a Sidecar detach after capability
+probing and reattachment about 2.9 seconds later. The async capture loop
+previously retried failed encoder initialization without a delay, even when
+the device node was missing. On Linux, with explicit v4l2m2m selection and a
+positively identified Sidecar during this process lifetime, wait for its
+dynamic node to return. Poll every 250 ms, allow at most three recovery
+attempts within a five-second window, and stop the stream cleanly when
+exhausted. The deadline bounds the decision to start another attempt, not
+the duration of a blocking FFmpeg call. Runtime encode/conversion errors
+end the Sidecar stream for a fresh client reconnect rather than blindly
+recreating an active bitstream. Other encoders retain their existing paths.
+
+Recheck Sidecar presence after explicit V4L2 validation even when H.264 and
+HEVC SDR succeeded. If the device disappeared, retry validation once after
+reattachment instead of using stale capabilities. Existing fallback policy
+remains in place.
+
+Optional: `zenith_v4l2_sidecar_sdr_only = enabled` skips the HEVC/AV1 10-bit
+probe when an Apple T2 Sidecar is visible and V4L2 is explicitly selected.
+Default disabled. This is intended for a machine where Sidecar is the desired
+V4L2 encoder, not a generic V4L2 capability assertion; leave disabled on
+systems using another V4L2 encoder. Real 8-bit H.264/HEVC probes remain.
+The observed timing of detach after a failed 10-bit probe does not prove
+causation. A/B test the option with the same 500 ms cooldown and workload.
+No changes to keyframe pacing, packet ownership, capture buffers, display
+resolution negotiation, kernel driver or power profiles.
+
+Regression tests exercise the retry decision with simulated monotonic time:
+absence, reappearance, cooldown, retry limit, hard deadline and reset.
+Hardware validation: repeated codec switches at native 720p/1080p; collect
+Zenith and kernel journals, confirm the SDR-only log when enabled, and
+inspect recovery logs if a natural detach occurs. Do not deliberately reset
+the T2 USB device during gameplay.

@@ -34,6 +34,7 @@ extern "C" {
 #include "video.h"
 #include "video/v4l2_pacing.h"
 #include "video/async_frame_tracker.h"
+#include "video/v4l2_init_recovery.h"
 
 #ifdef _WIN32
 extern "C" {
@@ -44,6 +45,30 @@ extern "C" {
 using namespace std::literals;
 
 namespace video {
+
+#ifdef __linux__
+  // The device node can change after a Sidecar USB reattachment.
+  // Query the kernel's current device names instead of hardcoding /dev/videoN.
+  // Remember a positively identified Sidecar while its dynamic USB node is absent.
+  static std::atomic<bool> t2_sidecar_seen {false};
+  static bool t2_sidecar_present() {
+    std::error_code ec;
+    const std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator it("/sys/class/video4linux", ec); !ec && it != end; it.increment(ec)) {
+      std::ifstream name(it->path() / "name");
+      std::string value;
+      if (std::getline(name, value) && value == "Apple T2 Sidecar Encoder") {
+        if (std::filesystem::exists(std::filesystem::path("/dev") / it->path().filename(), ec) && !ec) {
+          t2_sidecar_seen.store(true);
+          return true;
+        }
+        ec.clear();
+      }
+    }
+    return false;
+  }
+#endif
+
 
   namespace {
     /**
@@ -2676,7 +2701,9 @@ namespace video {
    * @param encoder Selected encoder.
    * @param channel_data Opaque channel data passed to packets.
    */
-  void encode_run(
+  enum class encode_run_result { stopped, init_failed, runtime_failed };
+
+  encode_run_result encode_run(
     int &frame_nr,  // Store progress of the frame number
     safe::mail_t mail,
     img_event_t images,
@@ -2689,7 +2716,7 @@ namespace video {
   ) {
     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
-      return;
+      return encode_run_result::init_failed;
     }
 
     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
@@ -2726,7 +2753,7 @@ namespace video {
       // in a separate scope.
       auto dummy_img = disp->alloc_img();
       if (!dummy_img || disp->dummy_img(dummy_img.get()) || session->convert(*dummy_img)) {
-        return;
+        return encode_run_result::init_failed;
       }
     }
 
@@ -2775,7 +2802,7 @@ namespace video {
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
-            return;
+            return encode_run_result::runtime_failed;
           }
         } else if (!images->running()) {
           break;
@@ -2810,7 +2837,7 @@ namespace video {
       }
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
-        return;
+        return encode_run_result::runtime_failed;
       }
 
       session->request_normal_frame();
@@ -2819,6 +2846,7 @@ namespace video {
       // This is useful for KVM switch scenarios where mouse may disappear during streaming
       platf::enable_mouse_keys();
     }
+    return encode_run_result::stopped;
   }
 
   /**
@@ -3212,6 +3240,16 @@ namespace video {
     // Encoding takes place on this thread
     platf::adjust_thread_priority(platf::thread_priority_e::high);
 
+#ifdef __linux__
+    const bool explicit_v4l2 = config::video.encoder == "v4l2m2m"sv &&
+                               chosen_encoder && chosen_encoder->name == "v4l2m2m"sv;
+    if (explicit_v4l2) {
+      t2_sidecar_present();
+    }
+    const bool recover_sidecar = explicit_v4l2 && t2_sidecar_seen.load();
+    v4l2_init_recovery_t recovery;
+#endif
+
     while (!shutdown_event->peek() && images->running()) {
       // Wait for the main capture event when the display is being reinitialized
       if (ref->reinit_event.peek()) {
@@ -3230,6 +3268,31 @@ namespace video {
       }
 
       auto &encoder = *chosen_encoder;
+
+#ifdef __linux__
+      if (recover_sidecar && encoder.name == "v4l2m2m"sv) {
+        const auto now = v4l2_init_recovery_t::clock::now();
+        const bool present = t2_sidecar_present();
+        if (!present && !recovery.active()) {
+          recovery.begin(now);
+          BOOST_LOG(warning) << "Apple T2 Sidecar absent before stream initialization; waiting for reattachment";
+        }
+        if (recovery.active()) {
+          switch (recovery.poll(now, present)) {
+            case v4l2_init_recovery_t::decision::stop:
+              BOOST_LOG(error) << "Apple T2 Sidecar initialization recovery exhausted; ending streaming session";
+              return;
+            case v4l2_init_recovery_t::decision::wait:
+              display.reset();
+              std::this_thread::sleep_for(250ms);
+              continue;
+            case v4l2_init_recovery_t::decision::retry:
+              BOOST_LOG(info) << "Apple T2 Sidecar initialization retry " << recovery.attempts() << "/3";
+              break;
+          }
+        }
+      }
+#endif
 
       auto encode_device = make_encode_device(*display, encoder, config);
       if (!encode_device) {
@@ -3250,7 +3313,7 @@ namespace video {
       }
       hdr_event->raise(std::move(hdr_info));
 
-      encode_run(
+      const auto result = encode_run(
         frame_nr,
         mail,
         images,
@@ -3261,6 +3324,26 @@ namespace video {
         *ref->encoder_p,
         channel_data
       );
+#ifdef __linux__
+      if (recover_sidecar && encoder.name == "v4l2m2m"sv) {
+        if (result == encode_run_result::init_failed) {
+          if (!recovery.active()) {
+            recovery.begin(v4l2_init_recovery_t::clock::now());
+            BOOST_LOG(warning) << "Apple T2 Sidecar stream initialization failed; entering bounded recovery";
+          }
+          // No packet was queued by the failed initialization. Keep frame numbering.
+          mail->event<bool>(mail::idr)->raise(true);
+        } else if (result == encode_run_result::runtime_failed) {
+          // Do not recreate an active bitstream blindly after a runtime error.
+          BOOST_LOG(error) << "Apple T2 Sidecar runtime encoding failed; ending session for a clean reconnect";
+          return;
+        } else {
+          recovery.reset();
+        }
+      }
+#else
+      (void) result;
+#endif
     }
   }
 
@@ -3595,6 +3678,14 @@ namespace video {
       };
 
       auto test_yuv420_hdr = [&](auto &flag_map, auto video_format) {
+#ifdef __linux__
+        if (encoder.name == "v4l2m2m"sv && config::video.encoder == "v4l2m2m"sv &&
+            config::video.zenith_v4l2_sidecar_sdr_only && t2_sidecar_present()) {
+          flag_map[encoder_t::DYNAMIC_RANGE] = false;
+          BOOST_LOG(info) << "Apple T2 Sidecar SDR-only policy: skipping 10-bit capability probe";
+          return;
+        }
+#endif
         if (encoder.name == "v4l2m2m"sv && !flag_map[encoder_t::PASSED]) {
           flag_map[encoder_t::DYNAMIC_RANGE] = false;
           return;
@@ -3675,25 +3766,6 @@ namespace video {
     return probe_missing_display;
   }
 
-#ifdef __linux__
-  // The device node can change after a Sidecar USB reattachment.
-  // Query the kernel's current device names instead of hardcoding /dev/videoN.
-  static bool t2_sidecar_present() {
-    std::error_code ec;
-    const std::filesystem::directory_iterator end;
-    for (std::filesystem::directory_iterator it("/sys/class/video4linux", ec); !ec && it != end; it.increment(ec)) {
-      std::ifstream name(it->path() / "name");
-      std::string value;
-      if (std::getline(name, value) && value == "Apple T2 Sidecar Encoder") {
-        if (std::filesystem::exists(std::filesystem::path("/dev") / it->path().filename(), ec) && !ec) {
-          return true;
-        }
-        ec.clear();
-      }
-    }
-    return false;
-  }
-#endif
 
   int probe_encoders() {
     if (!allow_encoder_probing()) {
@@ -3760,13 +3832,19 @@ namespace video {
           // Remove the encoder from the list entirely if it fails validation
           bool valid = false;
 #ifdef __linux__
-          const bool had_sidecar = encoder->name == "v4l2m2m"sv && t2_sidecar_present();
+          const bool explicit_v4l2 = encoder->name == "v4l2m2m"sv;
+          if (explicit_v4l2) {
+            t2_sidecar_present();
+          }
+          const bool had_sidecar = explicit_v4l2 && t2_sidecar_seen.load();
 #endif
           valid = validate_encoder(*encoder, previous_encoder && previous_encoder != encoder);
 #ifdef __linux__
           // A disappearing Sidecar is distinct from an unsupported codec or
           // missing display. Give its USB function time to reattach before fallback.
-          if (!valid && !probe_missing_display && had_sidecar && !t2_sidecar_present()) {
+          if (!probe_missing_display && had_sidecar && !t2_sidecar_present()) {
+            // Even a successful SDR validation is stale if the device has disappeared.
+            valid = false;
             BOOST_LOG(warning) << "Apple T2 Sidecar disappeared during encoder validation; waiting up to 5 seconds for reattachment";
             const auto deadline = std::chrono::steady_clock::now() + 5s;
             while (std::chrono::steady_clock::now() < deadline) {

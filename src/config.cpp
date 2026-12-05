@@ -707,7 +707,8 @@ namespace config {
     false,  // zenith_v4l2_pacing
     500,  // zenith_v4l2_keyframe_interval_ms
     true,  // zenith_v4l2_detach_packets
-    0  // zenith_v4l2_capture_buffers
+    0,  // zenith_v4l2_capture_buffers
+    false  // zenith_v4l2_sidecar_sdr_only
   };
 
   /**
@@ -1611,6 +1612,7 @@ namespace config {
     int_between_f(vars, "zenith_v4l2_keyframe_interval_ms", video.zenith_v4l2_keyframe_interval_ms, {100, 1000});
     bool_f(vars, "zenith_v4l2_detach_packets", video.zenith_v4l2_detach_packets);
     int_between_f(vars, "zenith_v4l2_capture_buffers", video.zenith_v4l2_capture_buffers, {0, 64});
+    bool_f(vars, "zenith_v4l2_sidecar_sdr_only", video.zenith_v4l2_sidecar_sdr_only);
 
     path_f(vars, "pkey", nvhttp.pkey);
     path_f(vars, "cert", nvhttp.cert);
