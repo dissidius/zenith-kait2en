@@ -21,12 +21,14 @@
 // local includes
 #include "cuda.h"
 #include "graphics.h"
+#include "kms_plane.h"
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "src/round_robin.h"
 #include "src/utility.h"
 #include "src/video.h"
+#include "v4l2.h"
 #include "vaapi.h"
 #include "vulkan_encode.h"
 #include "wayland.h"
@@ -1457,7 +1459,10 @@ namespace platf {
        * @param frame_timestamp Output timestamp assigned to the captured frame.
        * @return Capture status after refreshing framebuffer and cursor state.
        */
-      inline capture_e refresh(file_t *file, egl::surface_descriptor_t *sd, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp) {
+      inline capture_e refresh(file_t *file, egl::surface_descriptor_t *sd, std::optional<std::chrono::steady_clock::time_point> &frame_timestamp, bool *fullscreen_source = nullptr) {
+        if (fullscreen_source) {
+          *fullscreen_source = false;
+        }
         // Check for a change in HDR metadata
         if (connector_id) {
           auto connector_props = card.connector_props(*connector_id);
@@ -1470,6 +1475,16 @@ namespace platf {
         plane_t plane = drmModeGetPlane(card.fd.el, plane_id);
         frame_timestamp = std::chrono::steady_clock::now();
 
+        // Backport Sunshine #5885. A missing plane is also treated as empty.
+        const auto now = std::chrono::steady_clock::now();
+        if (empty_plane_timer.update(plane && plane->fb_id != 0, now)) {
+          BOOST_LOG(info) << "Reinitializing capture: plane ["sv << plane_id << "] has had no framebuffer for "sv
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(empty_plane_timer.empty_for(now)).count() << "ms"sv;
+          return capture_e::reinit;
+        }
+        if (!plane || !plane->fb_id) {
+          return capture_e::timeout;
+        }
         auto fb = card.fb(plane.get());
         if (!fb) {
           // This can happen if the display is being reconfigured while streaming
@@ -1509,11 +1524,47 @@ namespace platf {
         sd->modifier = fb->modifier;
         sd->fourcc = fb->pixel_format;
 
-        if (
-          fb->width != img_width ||
-          fb->height != img_height
-        ) {
-          return capture_e::reinit;
+        const bool geometry_changed = fb->width != img_width || fb->height != img_height;
+        // Restrict the fast path to the V4L2/EGL VRAM pipeline. Do not infer
+        // plane geometry from desktop scale, framebuffer size or a connector
+        // name. DRM SRC_* coordinates are unsigned 16.16 fixed point.
+        if (fullscreen_source && mem_type == mem_type_e::v4l2 &&
+            (geometry_changed || fb->width != width || fb->height != height)) {
+          crtc_t crtc = drmModeGetCrtc(card.fd.el, crtc_id);
+          if (crtc && crtc->mode_valid && plane->crtc_id == crtc_id &&
+              crtc->width == width && crtc->height == height) {
+            auto props = card.plane_props(plane_id);
+            auto value = [&](std::string_view name) {
+              return card.prop_value_by_name(props, name);
+            };
+            auto rotation = value("rotation"sv);
+            *fullscreen_source =
+              value("FB_ID"sv) == plane->fb_id &&
+              value("CRTC_ID"sv) == plane->crtc_id &&
+              value("SRC_X"sv) == 0 && value("SRC_Y"sv) == 0 &&
+              value("SRC_W"sv) == (static_cast<std::uint64_t>(fb->width) << 16) &&
+              value("SRC_H"sv) == (static_cast<std::uint64_t>(fb->height) << 16) &&
+              value("CRTC_X"sv) == 0 && value("CRTC_Y"sv) == 0 &&
+              value("CRTC_W"sv) == static_cast<std::uint64_t>(width) &&
+              value("CRTC_H"sv) == static_cast<std::uint64_t>(height) &&
+              (!rotation || *rotation == DRM_MODE_ROTATE_0);
+          }
+        }
+
+        if (geometry_changed) {
+          if (fullscreen_source && *fullscreen_source) {
+            BOOST_LOG(info) << "KMS fullscreen source resized from "sv
+                            << img_width << 'x' << img_height << " to "sv
+                            << fb->width << 'x' << fb->height
+                            << "; retaining "sv << width << 'x' << height << " capture geometry"sv;
+            img_width = fb->width;
+            img_height = fb->height;
+          } else {
+            BOOST_LOG(info) << "KMS framebuffer geometry changed from "sv
+                            << img_width << 'x' << img_height << " to "sv
+                            << fb->width << 'x' << fb->height << "; reinitializing capture"sv;
+            return capture_e::reinit;
+          }
         }
 
         update_cursor();
@@ -1597,6 +1648,8 @@ namespace platf {
       int img_height;  ///< Img height.
       int img_offset_x;  ///< Img offset x.
       int img_offset_y;  ///< Img offset y.
+
+      kms::empty_plane_timer_t empty_plane_timer {250ms};  ///< Reinitialize when the captured plane stays empty.
 
       int plane_id;  ///< Plane ID.
       int crtc_id;  ///< Crtc ID.
@@ -1734,6 +1787,12 @@ namespace platf {
 #ifdef SUNSHINE_BUILD_CUDA
         if (mem_type == mem_type_e::cuda) {
           return cuda::make_avcodec_encode_device(width, height, false);
+        }
+#endif
+
+#ifdef SUNSHINE_BUILD_V4L2
+        if (mem_type == mem_type_e::v4l2) {
+          return v4l2::make_avcodec_encode_device(width, height, false);
         }
 #endif
 
@@ -1915,6 +1974,18 @@ namespace platf {
         }
 #endif
 
+#ifdef SUNSHINE_BUILD_V4L2
+        if (mem_type == mem_type_e::v4l2) {
+          // The capture card need not provide a render node (e.g. t2bdrm).
+          // Honor the configured conversion GPU independently of the KMS source.
+          if (!config::video.adapter_name.empty() || drmGetNodeTypeFromFd(card.render_fd.el) != DRM_NODE_RENDER) {
+            BOOST_LOG(info) << "V4L2: using independent EGL render device for KMS capture"sv;
+            return v4l2::make_avcodec_encode_device(width, height, img_offset_x, img_offset_y, true);
+          }
+          return v4l2::make_avcodec_encode_device(width, height, dup(card.render_fd.el), img_offset_x, img_offset_y, true);
+        }
+#endif
+
         BOOST_LOG(error) << "Unsupported pixel format for egl::display_vram_t: "sv << platf::from_pix_fmt(pix_fmt);
         return nullptr;
       }
@@ -1955,6 +2026,10 @@ namespace platf {
 
         sleep_overshoot_logger.reset();
 
+        const bool measure = config::video.zenith_pipeline_stats;
+        auto stats_start = std::chrono::steady_clock::now();
+        std::uint64_t captures = 0, timeouts = 0;
+
         while (true) {
           if (vblank_pacing) {
             if (wait_vblank()) {
@@ -1981,6 +2056,22 @@ namespace platf {
 
           std::shared_ptr<platf::img_t> img_out;
           auto status = snapshot(pull_free_image_cb, img_out, 1000ms, *cursor);
+          if (measure) {
+            if (status == capture_e::ok) {
+              ++captures;
+            } else if (status == capture_e::timeout) {
+              ++timeouts;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const auto elapsed = std::chrono::duration<double>(now - stats_start).count();
+            if (elapsed >= 5.0) {
+              BOOST_LOG(info) << "Pipeline KMS VRAM: "sv << elapsed << "s; successful snapshots/s="sv
+                              << captures / elapsed << ", timeouts="sv << timeouts
+                              << ", pacing="sv << (vblank_pacing ? "vblank"sv : "timer"sv);
+              stats_start = now;
+              captures = timeouts = 0;
+            }
+          }
           switch (status) {
             case platf::capture_e::reinit:
             case platf::capture_e::error:
@@ -2022,7 +2113,7 @@ namespace platf {
         auto img = (egl::img_descriptor_t *) img_out.get();
         img->reset();
 
-        auto status = refresh(fb_fd, &img->sd, img->frame_timestamp);
+        auto status = refresh(fb_fd, &img->sd, img->frame_timestamp, &img->kms_fullscreen_source);
         if (status != capture_e::ok) {
           return status;
         }
@@ -2100,7 +2191,8 @@ namespace platf {
    * @return KMS display backend, or nullptr when initialization fails.
    */
   std::shared_ptr<display_t> kms_display(mem_type_e hwdevice_type, const std::string &display_name, const ::video::config_t &config) {
-    if (hwdevice_type == mem_type_e::vaapi || hwdevice_type == mem_type_e::cuda || hwdevice_type == mem_type_e::vulkan) {
+    using enum platf::mem_type_e;
+    if (hwdevice_type == vaapi || hwdevice_type == cuda || hwdevice_type == vulkan || hwdevice_type == v4l2) {
       auto disp = std::make_shared<kms::display_vram_t>(hwdevice_type);
 
       if (!disp->init(display_name, config)) {

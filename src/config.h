@@ -201,6 +201,13 @@ namespace config {
     int max_bitrate;  ///< Maximum bitrate ceiling in kbps for bitrate requested from the client.
     double minimum_fps_target;  ///< Lowest framerate that will be used when streaming. Range 0-1000, 0 = half of client's requested framerate.
     double max_fps_target;  ///< Zenith: highest framerate that will be streamed. Range 0-1000, 0 = no cap, honour the client's request.
+    bool zenith_vdd_keep_on_disconnect;  ///< Retain the virtual display and app for an ordinary disconnect (Linux).
+    bool zenith_pipeline_stats;  ///< Periodic capture and encoding diagnostics.
+    bool zenith_v4l2_pacing;  ///< Experimental V4L2 recovery coalescing and frame submission pacing.
+    int zenith_v4l2_keyframe_interval_ms;  ///< Minimum forced-keyframe interval when V4L2 pacing is enabled (100-1000 ms).
+    bool zenith_v4l2_detach_packets;  ///< Copy compressed V4L2 packets before transport to release driver capture buffers.
+    int zenith_v4l2_capture_buffers;  ///< Optional capture queue size; zero uses codec default.
+    bool zenith_v4l2_sidecar_sdr_only;  ///< Opt in to skipping 10-bit probes on a detected Sidecar with explicit V4L2 selection.
   };
 
   /**
@@ -280,6 +287,7 @@ namespace config {
     bool ds5_inputtino_randomize_mac;  ///< Randomize the inputtino DualSense MAC address.
 
     bool keyboard;  ///< Enable keyboard input from clients.
+    std::string keyboard_text_layout;  ///< Explicit Linux text layout: unicode, us or it.
     bool key_rightalt_to_key_win;  ///< Map the client Right Alt key to the Windows key.
     bool mouse;  ///< Enable mouse input from clients.
     bool controller;  ///< Enable controller input from clients.

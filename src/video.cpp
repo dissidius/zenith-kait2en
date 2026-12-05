@@ -6,6 +6,8 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <filesystem>
+#include <fstream>
 #include <list>
 #include <thread>
 
@@ -30,6 +32,10 @@ extern "C" {
 #include "platform/common.h"
 #include "sync.h"
 #include "video.h"
+#include "video/v4l2_pacing.h"
+#include "video/async_frame_tracker.h"
+#include "video/v4l2_init_recovery.h"
+#include "video/t2_sidecar_identity.h"
 
 #ifdef _WIN32
 extern "C" {
@@ -40,6 +46,45 @@ extern "C" {
 using namespace std::literals;
 
 namespace video {
+
+#ifdef __linux__
+  // The device node can change after a Sidecar USB reattachment.
+  // Query the kernel's current device names instead of hardcoding /dev/videoN.
+  // Remember a positively identified Sidecar while its dynamic USB node is absent.
+  static std::atomic<bool> t2_sidecar_seen {false};
+  static bool t2_sidecar_present() {
+    std::error_code ec;
+    const std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator it("/sys/class/video4linux", ec); !ec && it != end; it.increment(ec)) {
+      const auto entry = it->path();
+      if (entry.filename().string().rfind("video", 0) != 0) {
+        continue;
+      }
+      std::ifstream name(entry / "name");
+      std::string value;
+      std::getline(name, value);
+
+      // sysfs name is "t2-sidecar"; QUERYCAP reports a different card name.
+      std::error_code driver_ec;
+      const auto driver_link = std::filesystem::read_symlink(entry / "device" / "driver", driver_ec);
+      const auto driver_name = driver_ec ? std::string {} : driver_link.filename().string();
+      if (!is_t2_sidecar_identity(value, driver_name)) {
+        continue;
+      }
+      std::error_code node_ec;
+      const auto node = std::filesystem::path("/dev") / entry.filename();
+      if (std::filesystem::exists(node, node_ec) && !node_ec) {
+        if (!t2_sidecar_seen.exchange(true)) {
+          BOOST_LOG(info) << "Apple T2 Sidecar detected: " << node.string()
+                          << " (sysfs name: " << value << ", driver: " << driver_name << ")";
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+#endif
+
 
   namespace {
     /**
@@ -403,11 +448,15 @@ namespace video {
      * @param avcodec_ctx Open FFmpeg codec context for the selected encoder.
      * @param encode_device Platform encode device that supplies frames to FFmpeg.
      * @param inject Whether SPS/VPS replacement data should be injected.
+     * @param first_idr_packets_cnt Number of packets needed to form the first IDR frame.
      */
-    avcodec_encode_session_t(avcodec_ctx_t &&avcodec_ctx, std::unique_ptr<platf::avcodec_encode_device_t> encode_device, int inject):
+    avcodec_encode_session_t(avcodec_ctx_t &&avcodec_ctx, std::unique_ptr<platf::avcodec_encode_device_t> encode_device, int inject, uint8_t first_idr_packets_cnt):
         avcodec_ctx {std::move(avcodec_ctx)},
         device {std::move(encode_device)},
-        inject {inject} {
+        inject {inject},
+        // If the first packet already contains the IDR frame, then we don't need to reconstruct the packet again.
+        packets_needed_cnt {first_idr_packets_cnt > 1 ? first_idr_packets_cnt : uint8_t(0)} {
+      packets_needed.reserve(first_idr_packets_cnt);
     }
 
     /**
@@ -418,10 +467,45 @@ namespace video {
     avcodec_encode_session_t(avcodec_encode_session_t &&other) noexcept = default;
 
     ~avcodec_encode_session_t() {
-      // Flush any remaining frames in the encoder if the encoder started up (frame num > 0)
-      if (avcodec_ctx->frame_num > 0 && avcodec_send_frame(avcodec_ctx.get(), nullptr) == 0) {
-        packet_raw_avcodec pkt;
-        while (avcodec_receive_packet(avcodec_ctx.get(), pkt.av_packet) == 0);
+      // Account for packets from the existing shutdown drain, without sending
+      // them to a stream that has already ended. Validation sessions do not
+      // populate the async tracker, so they do not emit a streaming summary.
+      const bool report_async = config::video.zenith_pipeline_stats && async_frames.accepted() != 0;
+      std::uint64_t drain_packets = 0, drain_matched = 0, drain_unmatched = 0, drain_no_pts = 0;
+      int drain_status = AVERROR(EINVAL);
+      // Flush any remaining frames in the encoder if the encoder started up.
+      if (avcodec_ctx && avcodec_ctx->frame_num > 0) {
+        drain_status = avcodec_send_frame(avcodec_ctx.get(), nullptr);
+        if (drain_status == 0) {
+          packet_raw_avcodec pkt;
+          while ((drain_status = avcodec_receive_packet(avcodec_ctx.get(), pkt.av_packet)) == 0) {
+            if (report_async) {
+              ++drain_packets;
+              if (pkt.av_packet->pts == AV_NOPTS_VALUE) {
+                ++drain_no_pts;
+              } else if (async_frames.match(pkt.av_packet->pts)) {
+                ++drain_matched;
+              } else {
+                ++drain_unmatched;
+              }
+            }
+          }
+        }
+      }
+      if (report_async) {
+        const auto age = async_frames.age_summary(std::chrono::steady_clock::now(), 1s);
+        BOOST_LOG(info) << "Pipeline V4L2 session summary: accepted submissions="sv << async_frames.accepted()
+                        << ", matched before drain="sv << async_frames.matched() - drain_matched
+                        << ", drain packets="sv << drain_packets
+                        << ", drain matched="sv << drain_matched
+                        << ", drain unmatched PTS="sv << drain_unmatched
+                        << ", drain no PTS="sv << drain_no_pts
+                        << ", evicted submissions="sv << async_frames.evicted()
+                        << ", remaining unmatched submissions="sv << async_frames.outstanding()
+                        << ", outstanding at least 1s old="sv << age.overdue
+                        << ", oldest outstanding ms="sv << std::chrono::duration<double, std::milli>(age.oldest).count()
+                        << ", drain reached EOF="sv << (drain_status == AVERROR_EOF)
+                        << ", drain status="sv << drain_status;
       }
 
       // Order matters here because the context relies on the hwdevice still being valid
@@ -444,6 +528,10 @@ namespace video {
       vps = std::move(other.vps);
 
       inject = other.inject;
+      packets_needed_cnt = other.packets_needed_cnt;
+      packets_needed = std::move(other.packets_needed);
+      pipeline_stats = {};
+      async_frames = {};
 
       return *this;
     }
@@ -494,6 +582,25 @@ namespace video {
       request_idr_frame();
     }
 
+    /**
+     * @brief Flush the remaining frames from the encoder. This function will make avcodec_ctx unusable.
+     *
+     * @return Vector of remaining packets.
+     */
+    std::vector<std::unique_ptr<video::packet_raw_avcodec>> flush_rest_frames() {
+      std::vector<std::unique_ptr<video::packet_raw_avcodec>> packets;
+
+      // Flush the encoder by passing nullptr as the frame
+      if (avcodec_send_frame(avcodec_ctx.get(), nullptr) == 0) {
+        do {
+          packets.emplace_back(std::make_unique<video::packet_raw_avcodec>());
+        } while (avcodec_receive_packet(avcodec_ctx.get(), packets.back()->av_packet) == 0);
+        packets.pop_back();  // Remove the last packet which is invalid
+      }
+
+      return packets;
+    }
+
     avcodec_ctx_t avcodec_ctx;  ///< FFmpeg codec context owned by the encode session.
     std::unique_ptr<platf::avcodec_encode_device_t> device;  ///< Platform device used by the FFmpeg hardware encoder.
 
@@ -504,6 +611,18 @@ namespace video {
 
     // inject sps/vps data into idr pictures
     int inject;  ///< Number of upcoming IDR frames that should receive rewritten parameter sets.
+
+    uint8_t packets_needed_cnt;  ///< Number of encoder packets still required to complete the first IDR frame.
+    std::vector<std::unique_ptr<video::packet_raw_avcodec>> packets_needed;  ///< First-IDR packets held until the frame is complete.
+    struct {
+      std::chrono::steady_clock::time_point start {};
+      std::uint64_t submissions {}, packets {}, key_submissions {}, key_packets {}, older_packets {};
+      double send_ms {}, drain_ms {};
+      std::uint64_t matched {}, unmatched {}, evicted {}, matched_key_requests {}, matched_key_packets {};
+      std::size_t outstanding_peak {};
+      double packet_ms {}, packet_max_ms {};
+    } pipeline_stats;
+    async_frame_tracker_t async_frames;
   };
 
   /**
@@ -1302,6 +1421,57 @@ namespace video {
     LIMITED_GOP_SIZE | PARALLEL_ENCODING
   };
   #endif  // SUNSHINE_BUILD_VULKAN
+
+  #ifdef SUNSHINE_BUILD_V4L2
+  /**
+   * @brief FFmpeg V4L2 M2M encoder configuration.
+   */
+  encoder_t v4l2m2m {
+    "v4l2m2m"sv,
+    std::make_unique<encoder_platform_formats_avcodec>(
+      AV_HWDEVICE_TYPE_NONE,
+      AV_HWDEVICE_TYPE_NONE,
+      AV_PIX_FMT_NONE,
+      AV_PIX_FMT_NV12,
+      AV_PIX_FMT_P010,
+      AV_PIX_FMT_NONE,
+      AV_PIX_FMT_NONE,
+      nullptr,
+      platf::mem_type_e::v4l2
+    ),
+    {
+      {},  // Common options
+      {},  // SDR-specific options
+      {},  // HDR-specific options
+      {},  // YUV444 SDR-specific options
+      {},  // YUV444 HDR-specific options
+      {},  // Fallback options
+      "av1_v4l2m2m"s,
+      {},  // capabilities
+    },
+    {
+      {},  // Common options
+      {},  // SDR-specific options
+      {},  // HDR-specific options
+      {},  // YUV444 SDR-specific options
+      {},  // YUV444 HDR-specific options
+      {},  // Fallback options
+      "hevc_v4l2m2m"s,
+      {},  // capabilities
+    },
+    {
+      {},  // Common options
+      {},  // SDR-specific options
+      {},  // HDR-specific options
+      {},  // YUV444 SDR-specific options
+      {},  // YUV444 HDR-specific options
+      {},  // Fallback options
+      "h264_v4l2m2m"s,
+      {},  // capabilities
+    },
+    PARALLEL_ENCODING
+  };
+  #endif  // SUNSHINE_BUILD_V4L2
 #endif  // linux
 
 #ifdef __APPLE__
@@ -1393,6 +1563,9 @@ namespace video {
     &vulkan,
   #endif
     &vaapi,
+  #ifdef SUNSHINE_BUILD_V4L2
+    &v4l2m2m,
+  #endif
 #endif
 #ifdef __APPLE__
     &videotoolbox,
@@ -1456,6 +1629,16 @@ namespace video {
     // Refresh the display names
     auto old_display_names = std::move(display_names);
     display_names = platf::display_names(dev_type);
+#ifdef __linux__
+    // A session-scoped virtual target takes precedence over a stale physical
+    // display index or a partial portal enumeration. Let the selected backend
+    // fail explicitly if it cannot open that target, instead of mirroring.
+    if (const auto vdd = display_device::map_output_name(""); !vdd.empty()) {
+      display_names = {vdd};
+      current_display_index = 0;
+      return;
+    }
+#endif
 
     // If we now have no displays, let's put the old display array back and fail
     if (display_names.empty() && !old_display_names.empty()) {
@@ -1754,6 +1937,75 @@ namespace video {
     }
   }
 
+  // V4L2 capture packets can retain a reference to a driver-owned buffer.
+  // Copy the compressed payload before it enters the asynchronous transport queue
+  // (or the initial IDR collector), then release the original reference promptly.
+  int detach_v4l2_packet(AVPacket *packet) {
+    packet_raw_avcodec detached;
+    if (!detached.av_packet) {
+      return AVERROR(ENOMEM);
+    }
+    int ret = av_new_packet(detached.av_packet, packet->size);
+    if (ret < 0) {
+      return ret;
+    }
+    if (packet->size > 0) {
+      memcpy(detached.av_packet->data, packet->data, packet->size);
+    }
+    ret = av_packet_copy_props(detached.av_packet, packet);
+    if (ret < 0) {
+      return ret;
+    }
+    av_packet_unref(packet);
+    av_packet_move_ref(packet, detached.av_packet);
+    return 0;
+  }
+
+  int collect_first_idr_packet(uint8_t &packets_needed_cnt, std::vector<std::unique_ptr<packet_raw_avcodec>> &packets_needed, std::unique_ptr<packet_raw_avcodec> &packet) {
+    if (!packets_needed_cnt) {
+      return 0;
+    }
+
+    packets_needed_cnt--;
+    if (packets_needed_cnt > 0) {
+      BOOST_LOG(debug) << "Stashing packet "sv << packets_needed.size() << " for the first IDR frame";
+      packets_needed.emplace_back(std::move(packet));
+      return 1;
+    }
+
+    BOOST_LOG(debug) << "Releasing stashed packets for the first IDR frame";
+    packet_raw_avcodec merged;
+    if (!merged.av_packet) {
+      BOOST_LOG(error) << "Failed to allocate AVPacket for stashed packets";
+      return -1;
+    }
+
+    int new_size = packet->av_packet->size;
+    for (const auto &stashed_packet : packets_needed) {
+      new_size += stashed_packet->av_packet->size;
+    }
+    if (av_new_packet(merged.av_packet, new_size)) {
+      BOOST_LOG(error) << "Failed to allocate AVPacket data for stashed packets";
+      return -1;
+    }
+
+    int copy_offset = 0;
+    for (const auto &stashed_packet : packets_needed) {
+      memcpy(merged.av_packet->data + copy_offset, stashed_packet->av_packet->data, stashed_packet->av_packet->size);
+      copy_offset += stashed_packet->av_packet->size;
+    }
+    memcpy(merged.av_packet->data + copy_offset, packet->av_packet->data, packet->av_packet->size);
+    if (av_packet_copy_props(merged.av_packet, packet->av_packet)) {
+      BOOST_LOG(error) << "Failed to copy AVPacket properties for stashed packets";
+      return -1;
+    }
+
+    av_packet_unref(packet->av_packet);
+    av_packet_move_ref(packet->av_packet, merged.av_packet);
+    packets_needed.clear();
+    return 0;
+  }
+
   /**
    * @brief Drain encoded packets from an FFmpeg encoder session.
    *
@@ -1773,8 +2025,74 @@ namespace video {
     auto &sps = session.sps;
     auto &vps = session.vps;
 
+    // Count FFmpeg submission and output separately: hardware encoders are
+    // asynchronous. Packet rate is not necessarily distinct video-frame rate.
+    const bool measure = config::video.zenith_pipeline_stats;
+    const bool track_async = ctx->codec && ctx->codec->name &&
+                             std::string_view(ctx->codec->name).ends_with("_v4l2m2m");
+    const bool key_requested = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
+    auto &stats = session.pipeline_stats;
+    const auto started = std::chrono::steady_clock::now();
+    if (measure && stats.start == std::chrono::steady_clock::time_point {}) {
+      stats.start = started;
+    }
+    auto after_send = started;
+    auto report = util::fail_guard([&]() {
+      if (!measure) {
+        return;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      stats.drain_ms += std::chrono::duration<double, std::milli>(now - after_send).count();
+      const auto elapsed = std::chrono::duration<double>(now - stats.start).count();
+      if (elapsed >= 5.0) {
+        BOOST_LOG(info) << "Pipeline AVCodec: "sv << elapsed << "s; submissions/s="sv
+                        << stats.submissions / elapsed << ", packets/s="sv << stats.packets / elapsed
+                        << ", key submissions="sv << stats.key_submissions << ", key packets="sv << stats.key_packets
+                        << ", older-PTS packets="sv << stats.older_packets
+                        << ", send ms total="sv << stats.send_ms << ", drain ms total="sv << stats.drain_ms;
+        if (track_async) {
+          const auto age = session.async_frames.age_summary(now, 1s);
+          BOOST_LOG(info) << "Pipeline V4L2 PTS: matched="sv << stats.matched
+                          << ", unmatched packets="sv << stats.unmatched
+                          << ", evicted submissions="sv << stats.evicted
+                          << ", outstanding="sv << session.async_frames.outstanding()
+                          << ", peak outstanding="sv << stats.outstanding_peak
+                          << ", matched key requests="sv << stats.matched_key_requests
+                          << ", matching key packets="sv << stats.matched_key_packets
+                          << ", mean submit-to-packet ms="sv << (stats.matched ? stats.packet_ms / stats.matched : 0.0)
+                          << ", max submit-to-packet ms="sv << stats.packet_max_ms
+                          << ", outstanding at least 1s old="sv << age.overdue
+                          << ", oldest outstanding ms="sv << std::chrono::duration<double, std::milli>(age.oldest).count()
+                          << ", cumulative accepted="sv << session.async_frames.accepted()
+                          << ", cumulative matched="sv << session.async_frames.matched()
+                          << ", cumulative evicted="sv << session.async_frames.evicted();
+        }
+        stats = {};
+        stats.start = now;
+      }
+    });
+
     // send the frame to the encoder
-    auto ret = avcodec_send_frame(ctx.get(), frame);
+    auto ret = session.device->send_frame(ctx.get());
+    if (measure) {
+      after_send = std::chrono::steady_clock::now();
+      stats.send_ms += std::chrono::duration<double, std::milli>(after_send - started).count();
+      if (ret >= 0) {
+        ++stats.submissions;
+        if (key_requested) {
+          ++stats.key_submissions;
+        }
+      }
+    }
+    // Track accepted V4L2 submissions even with diagnostics disabled: the
+    // packet PTS, not the latest input frame, identifies its capture time.
+    if (ret >= 0 && track_async) {
+      const bool evicted = session.async_frames.submit({frame_nr, key_requested, started, frame_timestamp});
+      if (measure) {
+        stats.evicted += evicted;
+        stats.outstanding_peak = std::max(stats.outstanding_peak, session.async_frames.outstanding());
+      }
+    }
     if (ret < 0) {
       char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
       BOOST_LOG(error) << "Could not send a frame for encoding: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, ret);
@@ -1784,7 +2102,7 @@ namespace video {
 
     while (ret >= 0) {
       auto packet = std::make_unique<packet_raw_avcodec>();
-      auto av_packet = packet.get()->av_packet;
+      auto &av_packet = packet.get()->av_packet;
 
       ret = avcodec_receive_packet(ctx.get(), av_packet);
       if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
@@ -1793,12 +2111,59 @@ namespace video {
         return ret;
       }
 
-      if (av_packet->flags & AV_PKT_FLAG_KEY) {
-        BOOST_LOG(debug) << "Frame "sv << frame_nr << ": IDR Keyframe (AV_FRAME_FLAG_KEY)"sv;
+      if (track_async && config::video.zenith_v4l2_detach_packets) {
+        const auto detach_status = detach_v4l2_packet(av_packet);
+        if (detach_status < 0) {
+          BOOST_LOG(error) << "Could not detach V4L2 capture packet from driver buffer: " << detach_status;
+          return detach_status;
+        }
       }
 
-      if ((frame->flags & AV_FRAME_FLAG_KEY) && !(av_packet->flags & AV_PKT_FLAG_KEY)) {
-        BOOST_LOG(error) << "Encoder did not produce IDR frame when requested!"sv;
+      const int collection_status = collect_first_idr_packet(session.packets_needed_cnt, session.packets_needed, packet);
+      if (collection_status < 0) {
+        return -1;
+      }
+      if (collection_status > 0) {
+        continue;
+      }
+
+      const bool key_packet = (av_packet->flags & AV_PKT_FLAG_KEY) != 0;
+      if (measure) {
+        ++stats.packets;
+        if (key_packet) {
+          ++stats.key_packets;
+        }
+        if (av_packet->pts != AV_NOPTS_VALUE && av_packet->pts < frame_nr) {
+          ++stats.older_packets;
+        }
+      }
+      std::optional<async_frame_tracker_t::submission_t> submitted;
+      if (track_async && av_packet->pts != AV_NOPTS_VALUE) {
+        submitted = session.async_frames.match(av_packet->pts);
+      }
+      if (measure && track_async) {
+        if (submitted) {
+          ++stats.matched;
+          const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submitted->submitted).count();
+          stats.packet_ms += ms;
+          stats.packet_max_ms = std::max(stats.packet_max_ms, ms);
+          if (submitted->key_requested) {
+            ++stats.matched_key_requests;
+            stats.matched_key_packets += key_packet;
+          }
+        } else {
+          ++stats.unmatched;
+        }
+      }
+      if (key_packet) {
+        BOOST_LOG(debug) << "Packet PTS "sv << av_packet->pts << ": keyframe (AV_PKT_FLAG_KEY)"sv;
+      }
+
+      // The packet may describe an earlier submitted frame. Only compare the
+      // key request to a packet with the same PTS; older packets are not proof
+      // of a failed request. This is a diagnostic correction, not IDR pacing.
+      if (av_packet->pts == frame_nr && (frame->flags & AV_FRAME_FLAG_KEY) && !key_packet) {
+        BOOST_LOG(error) << "Encoder returned a non-key packet for the requested keyframe PTS "sv << frame_nr;
       }
 
       if (session.inject) {
@@ -1826,7 +2191,11 @@ namespace video {
         );
       }
 
-      if (av_packet && av_packet->pts == frame_nr) {
+      if (submitted) {
+        // Preserve nullopt for repeated frames; transport retains its existing
+        // rate-control fallback for those and for unmatched or missing PTS.
+        packet->frame_timestamp = submitted->capture_timestamp;
+      } else if (av_packet && av_packet->pts == frame_nr) {
         packet->frame_timestamp = frame_timestamp;
       }
 
@@ -2188,6 +2557,15 @@ namespace video {
 
       // Allow the encoding device a final opportunity to set/unset or override any options
       encode_device->init_codec_options(ctx.get(), &options);
+      if (encoder.name == "v4l2m2m"sv && config::video.zenith_v4l2_capture_buffers > 0) {
+        const auto count = std::max(4, config::video.zenith_v4l2_capture_buffers);
+        if (ctx->priv_data && av_opt_find(ctx->priv_data, "num_capture_buffers", nullptr, 0, 0)) {
+          av_dict_set_int(&options, "num_capture_buffers", count, 0);
+          BOOST_LOG(info) << "V4L2 requested capture buffers: " << count;
+        } else {
+          BOOST_LOG(warning) << "V4L2 codec does not expose num_capture_buffers; using codec default";
+        }
+      }
 
       if (auto status = avcodec_open2(ctx.get(), codec, &options)) {
         char err_str[AV_ERROR_MAX_STRING_SIZE] {0};
@@ -2257,7 +2635,7 @@ namespace video {
 
     std::unique_ptr<platf::avcodec_encode_device_t> encode_device_final;
 
-    if (!encode_device->data) {
+    if (!encode_device->data && !encode_device->owns_conversion_buffers) {
       auto software_encode_device = std::make_unique<avcodec_software_encode_device_t>();
 
       if (software_encode_device->init(width, height, frame.get(), sw_fmt, hardware)) {
@@ -2270,7 +2648,7 @@ namespace video {
       encode_device_final = std::move(encode_device);
     }
 
-    if (encode_device_final->set_frame(frame.release(), ctx->hw_frames_ctx)) {
+    if (encode_device_final->set_frame(frame.release(), ctx->hw_frames_ctx) || encode_device_final->load_opened_context(ctx.get())) {
       return nullptr;
     }
 
@@ -2281,7 +2659,8 @@ namespace video {
       std::move(encode_device_final),
 
       // 0 ==> don't inject, 1 ==> inject for h264, 2 ==> inject for hevc
-      config.videoFormat <= 1 ? (1 - (int) video_format[encoder_t::VUI_PARAMETERS]) * (1 + config.videoFormat) : 0
+      config.videoFormat <= 1 ? (1 - static_cast<int>(video_format[encoder_t::VUI_PARAMETERS])) * (1 + config.videoFormat) : 0,
+      video_format.first_idr_packets_cnt
     );
 
     return session;
@@ -2338,7 +2717,9 @@ namespace video {
    * @param encoder Selected encoder.
    * @param channel_data Opaque channel data passed to packets.
    */
-  void encode_run(
+  enum class encode_run_result { stopped, init_failed, runtime_failed };
+
+  encode_run_result encode_run(
     int &frame_nr,  // Store progress of the frame number
     safe::mail_t mail,
     img_event_t images,
@@ -2351,7 +2732,7 @@ namespace video {
   ) {
     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
-      return;
+      return encode_run_result::init_failed;
     }
 
     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
@@ -2388,8 +2769,17 @@ namespace video {
       // in a separate scope.
       auto dummy_img = disp->alloc_img();
       if (!dummy_img || disp->dummy_img(dummy_img.get()) || session->convert(*dummy_img)) {
-        return;
+        return encode_run_result::init_failed;
       }
+    }
+
+    const bool paced_v4l2 = config::video.zenith_v4l2_pacing &&
+                            encoder.name == "v4l2m2m"sv && config.framerate > 0;
+    const auto key_interval = std::chrono::milliseconds {config::video.zenith_v4l2_keyframe_interval_ms};
+    v4l2_pacing_t pacing {config.framerate > 0 ? capture_frame_interval(config) : std::chrono::nanoseconds {0}, key_interval};
+    if (paced_v4l2) {
+      BOOST_LOG(info) << "V4L2 recovery pacing enabled: target "sv << config.framerate
+                      << "fps, keyframe request interval "sv << key_interval.count() << "ms"sv;
     }
 
     while (true) {
@@ -2397,13 +2787,22 @@ namespace video {
 
       while (invalidate_ref_frames_events->peek()) {
         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
-          session->invalidate_ref_frames(frames->first, frames->second);
+          if (paced_v4l2) {
+            // This encoder does not support reference-frame invalidation.
+            pacing.request_keyframe();
+          } else {
+            session->invalidate_ref_frames(frames->first, frames->second);
+          }
         }
       }
 
       if (idr_events->peek()) {
-        requested_idr_frame = true;
         idr_events->pop();
+        if (paced_v4l2) {
+          pacing.request_keyframe();
+        } else {
+          requested_idr_frame = true;
+        }
       }
 
       if (requested_idr_frame) {
@@ -2412,16 +2811,26 @@ namespace video {
 
       std::optional<std::chrono::steady_clock::time_point> frame_timestamp;
 
-      // Encode at a minimum FPS to avoid image quality issues with static content
-      if (!requested_idr_frame || images->peek()) {
+      // V4L2 recovery demand must not bypass the normal capture wait. Static
+      // content still gets a repeated frame on the existing minimum-FPS timeout.
+      if (paced_v4l2 || !requested_idr_frame || images->peek()) {
         if (auto img = images->pop(max_frametime)) {
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
-            return;
+            return encode_run_result::runtime_failed;
           }
         } else if (!images->running()) {
           break;
+        }
+      }
+
+      if (paced_v4l2) {
+        if (auto deadline = pacing.next_submission()) {
+          std::this_thread::sleep_until(*deadline);
+        }
+        if (pacing.take_keyframe(std::chrono::steady_clock::now())) {
+          session->request_idr_frame();
         }
       }
 
@@ -2439,9 +2848,12 @@ namespace video {
         break;
       }
 
+      if (paced_v4l2) {
+        pacing.mark_submission(std::chrono::steady_clock::now());
+      }
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
-        return;
+        return encode_run_result::runtime_failed;
       }
 
       session->request_normal_frame();
@@ -2450,6 +2862,7 @@ namespace video {
       // This is useful for KVM switch scenarios where mouse may disappear during streaming
       platf::enable_mouse_keys();
     }
+    return encode_run_result::stopped;
   }
 
   /**
@@ -2843,6 +3256,16 @@ namespace video {
     // Encoding takes place on this thread
     platf::adjust_thread_priority(platf::thread_priority_e::high);
 
+#ifdef __linux__
+    const bool explicit_v4l2 = config::video.encoder == "v4l2m2m"sv &&
+                               chosen_encoder && chosen_encoder->name == "v4l2m2m"sv;
+    if (explicit_v4l2) {
+      t2_sidecar_present();
+    }
+    const bool recover_sidecar = explicit_v4l2 && t2_sidecar_seen.load();
+    v4l2_init_recovery_t recovery;
+#endif
+
     while (!shutdown_event->peek() && images->running()) {
       // Wait for the main capture event when the display is being reinitialized
       if (ref->reinit_event.peek()) {
@@ -2861,6 +3284,31 @@ namespace video {
       }
 
       auto &encoder = *chosen_encoder;
+
+#ifdef __linux__
+      if (recover_sidecar && encoder.name == "v4l2m2m"sv) {
+        const auto now = v4l2_init_recovery_t::clock::now();
+        const bool present = t2_sidecar_present();
+        if (!present && !recovery.active()) {
+          recovery.begin(now);
+          BOOST_LOG(warning) << "Apple T2 Sidecar absent before stream initialization; waiting for reattachment";
+        }
+        if (recovery.active()) {
+          switch (recovery.poll(now, present)) {
+            case v4l2_init_recovery_t::decision::stop:
+              BOOST_LOG(error) << "Apple T2 Sidecar initialization recovery exhausted; ending streaming session";
+              return;
+            case v4l2_init_recovery_t::decision::wait:
+              display.reset();
+              std::this_thread::sleep_for(250ms);
+              continue;
+            case v4l2_init_recovery_t::decision::retry:
+              BOOST_LOG(info) << "Apple T2 Sidecar initialization retry " << recovery.attempts() << "/3";
+              break;
+          }
+        }
+      }
+#endif
 
       auto encode_device = make_encode_device(*display, encoder, config);
       if (!encode_device) {
@@ -2881,7 +3329,7 @@ namespace video {
       }
       hdr_event->raise(std::move(hdr_info));
 
-      encode_run(
+      const auto result = encode_run(
         frame_nr,
         mail,
         images,
@@ -2892,6 +3340,26 @@ namespace video {
         *ref->encoder_p,
         channel_data
       );
+#ifdef __linux__
+      if (recover_sidecar && encoder.name == "v4l2m2m"sv) {
+        if (result == encode_run_result::init_failed) {
+          if (!recovery.active()) {
+            recovery.begin(v4l2_init_recovery_t::clock::now());
+            BOOST_LOG(warning) << "Apple T2 Sidecar stream initialization failed; entering bounded recovery";
+          }
+          // No packet was queued by the failed initialization. Keep frame numbering.
+          mail->event<bool>(mail::idr)->raise(true);
+        } else if (result == encode_run_result::runtime_failed) {
+          // Do not recreate an active bitstream blindly after a runtime error.
+          BOOST_LOG(error) << "Apple T2 Sidecar runtime encoding failed; ending session for a clean reconnect";
+          return;
+        } else {
+          recovery.reset();
+        }
+      }
+#else
+      (void) result;
+#endif
     }
   }
 
@@ -2933,10 +3401,47 @@ namespace video {
   }
 
   /**
-   * @brief Enumerates supported validate flag options.
+   * @brief Result of a configuration validation.
    */
-  enum validate_flag_e {
-    VUI_PARAMS = 0x01,  ///< VUI parameters
+  struct validate_result_t {
+    /**
+     * @brief Enumerates supported validate flag options.
+     */
+    enum validate_flag_e {
+      VUI_PARAMS = 0x01,  ///< VUI parameters
+    };
+
+    bool success;  ///< Whether the encoder accepted and successfully encoded the validation frame.
+    std::byte flags;  ///< Bitwise combination of validate_flag_e capabilities observed during validation.
+    uint8_t first_idr_packets_cnt;  ///< Number of packets emitted for the first IDR frame, including separate parameter-set packets.
+
+    /**
+     * @brief Construct a failed validation result with all capabilities cleared.
+     *
+     * @return Failed validation result.
+     */
+    static constexpr validate_result_t error() {
+      return validate_result_t {false};
+    }
+
+    /**
+     * @brief Test whether a validation capability was observed.
+     *
+     * @param flag Capability to test.
+     * @return True when the capability is set.
+     */
+    bool has_flag(validate_flag_e flag) const {
+      return (flags & static_cast<std::byte>(flag)) != std::byte {};
+    }
+
+    /**
+     * @brief Set a validation capability.
+     *
+     * @param flag Capability to set.
+     */
+    void set_flag(validate_flag_e flag) {
+      flags |= static_cast<std::byte>(flag);
+    }
   };
 
   /**
@@ -2945,58 +3450,97 @@ namespace video {
    * @param disp Display connection or display handle.
    * @param encoder Encoder configuration or encoder instance.
    * @param config Configuration values to apply.
-   * @return 0 when the selected encoder/device accepts the configuration; nonzero otherwise.
+   * @return Validation status, detected capabilities, and first-IDR packet count.
    */
-  int validate_config(std::shared_ptr<platf::display_t> disp, const encoder_t &encoder, const config_t &config) {
+  validate_result_t validate_config(std::shared_ptr<platf::display_t> disp, const encoder_t &encoder, const config_t &config) {
     auto encode_device = make_encode_device(*disp, encoder, config);
     if (!encode_device) {
-      return -1;
+      return validate_result_t::error();
     }
 
     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
-      return -1;
+      return validate_result_t::error();
     }
 
     {
       // Image buffers are large, so we use a separate scope to free it immediately after convert()
       auto img = disp->alloc_img();
       if (!img || disp->dummy_img(img.get()) || session->convert(*img)) {
-        return -1;
+        return validate_result_t::error();
       }
     }
 
     session->request_idr_frame();
 
-    auto packets = mail::man->queue<packet_t>(mail::video_packets);
-    while (!packets->peek()) {
-      if (encode(1, *session, packets, nullptr, {})) {
-        return -1;
+    bool has_vui_params = false;
+    bool is_first_frame_idr = false;
+    uint8_t first_idr_packets_cnt = 0;
+
+    // libavcodec does not require that an IDR frame must be placed in the first packet;
+    // some encoders may output certain packets first (such as H.264 SPS and PPS).
+    if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(session.get())) {
+      avcodec_session->device->frame->pts = 1;
+      auto ret = avcodec_session->device->send_frame(avcodec_session->avcodec_ctx.get());
+      if (ret < 0) {
+        std::array<char, AV_ERROR_MAX_STRING_SIZE> err_str {0};
+        BOOST_LOG(error) << "Could not send a frame for encoding: "sv << av_make_error_string(err_str.data(), AV_ERROR_MAX_STRING_SIZE, ret);
+        return validate_result_t::error();
       }
-    }
 
-    auto packet = packets->pop();
-    if (!packet->is_idr()) {
-      BOOST_LOG(error) << "First packet type is not an IDR frame"sv;
+      auto avcodec_packets = avcodec_session->flush_rest_frames();
+      if (avcodec_packets.size() > 5) {
+        BOOST_LOG(error) << "Received >5 packets for the first IDR frame (weird). Marking validation as failed."sv;
+        return validate_result_t::error();
+      }
+      if (avcodec_packets.empty()) {
+        BOOST_LOG(error) << "Received no packets for the first IDR frame. Marking validation as failed."sv;
+        return validate_result_t::error();
+      }
 
-      return -1;
-    }
+      std::vector<AVPacket *> avcodec_packets_raw(avcodec_packets.size());
+      std::transform(avcodec_packets.begin(), avcodec_packets.end(), avcodec_packets_raw.begin(), [](auto &packet) {
+        return packet->av_packet;
+      });
 
-    int flag = 0;
-
-    // This check only applies for H.264 and HEVC
-    if (config.videoFormat <= 1) {
-      if (auto packet_avcodec = dynamic_cast<packet_raw_avcodec *>(packet.get())) {
-        if (cbs::validate_sps(packet_avcodec->av_packet, config.videoFormat ? AV_CODEC_ID_H265 : AV_CODEC_ID_H264)) {
-          flag |= VUI_PARAMS;
+      is_first_frame_idr = std::any_of(avcodec_packets.begin(), avcodec_packets.end(), [](auto &packet) {
+        return packet->is_idr();
+      });
+      // This check only applies for H.264 and HEVC
+      has_vui_params = config.videoFormat > 1 || cbs::validate_sps(avcodec_packets_raw, config.videoFormat ? AV_CODEC_ID_H265 : AV_CODEC_ID_H264);
+      first_idr_packets_cnt = static_cast<uint8_t>(avcodec_packets.size());
+    } else {
+      auto packets = mail::man->queue<packet_t>(mail::video_packets);
+      while (!packets->peek()) {
+        if (encode(1, *session, packets, nullptr, {})) {
+          return validate_result_t::error();
         }
-      } else {
-        // Don't check it for non-avcodec encoders.
-        flag |= VUI_PARAMS;
       }
+
+      auto packet = packets->pop();
+      is_first_frame_idr = packet->is_idr();
+      // Don't check it for non-avcodec encoders.
+      has_vui_params = true;
+      first_idr_packets_cnt = 1;
     }
 
-    return flag;
+    if (!is_first_frame_idr) {
+      BOOST_LOG(error) << "First packet type is not an IDR frame"sv;
+      return validate_result_t::error();
+    }
+    if (!has_vui_params && first_idr_packets_cnt > 1) {
+      BOOST_LOG(error) << "Encoder splitting the first IDR frame into multiple packets without VUI parameters is not supported for now."sv;
+      return validate_result_t::error();
+    }
+
+    validate_result_t result {true};
+
+    if (has_vui_params) {
+      result.set_flag(validate_result_t::VUI_PARAMS);
+    }
+    result.first_idr_packets_cnt = first_idr_packets_cnt;
+
+    return result;
   }
 
   /**
@@ -3019,8 +3563,8 @@ namespace video {
     encoder.av1.capabilities.set();
 
     // First, test encoder viability
-    config_t config_max_ref_frames {1920, 1080, 60, 6000, 1000, 1, 1, 1, 0, 0, 0};
-    config_t config_autoselect {1920, 1080, 60, 6000, 1000, 1, 0, 1, 0, 0, 0};
+    config_t config_max_ref_frames {1920, 1080, 30, 3000, 1000, 1, 1, 1, 0, 0, 0};
+    config_t config_autoselect {1920, 1080, 30, 3000, 1000, 1, 0, 1, 0, 0, 0};
 
     // If the encoder isn't supported at all (not even H.264), bail early
     reset_display(disp, encoder.platform_formats->dev_type, output_name, config_autoselect);
@@ -3040,24 +3584,25 @@ namespace video {
 
     // If we're expecting failure, use the autoselect ref config first since that will always succeed
     // if the encoder is available.
-    auto max_ref_frames_h264 = expect_failure ? -1 : validate_config(disp, encoder, config_max_ref_frames);
-    auto autoselect_h264 = max_ref_frames_h264 >= 0 ? max_ref_frames_h264 : validate_config(disp, encoder, config_autoselect);
-    if (autoselect_h264 < 0) {
+    auto max_ref_frames_h264 = expect_failure ? validate_result_t::error() : validate_config(disp, encoder, config_max_ref_frames);
+    auto autoselect_h264 = max_ref_frames_h264.success ? max_ref_frames_h264 : validate_config(disp, encoder, config_autoselect);
+    if (!autoselect_h264.success) {
       return false;
     } else if (expect_failure) {
       // We expected failure, but actually succeeded. Do the max_ref_frames probe we skipped.
       max_ref_frames_h264 = validate_config(disp, encoder, config_max_ref_frames);
     }
 
-    std::vector<std::pair<validate_flag_e, encoder_t::flag_e>> packet_deficiencies {
-      {VUI_PARAMS, encoder_t::VUI_PARAMETERS},
+    std::vector<std::pair<validate_result_t::validate_flag_e, encoder_t::flag_e>> packet_deficiencies {
+      {validate_result_t::VUI_PARAMS, encoder_t::VUI_PARAMETERS},
     };
 
     for (auto [validate_flag, encoder_flag] : packet_deficiencies) {
-      encoder.h264[encoder_flag] = (max_ref_frames_h264 & validate_flag && autoselect_h264 & validate_flag);
+      encoder.h264[encoder_flag] = (max_ref_frames_h264.has_flag(validate_flag) && autoselect_h264.has_flag(validate_flag));
     }
 
-    encoder.h264[encoder_t::REF_FRAMES_RESTRICT] = max_ref_frames_h264 >= 0;
+    encoder.h264.first_idr_packets_cnt = autoselect_h264.first_idr_packets_cnt;
+    encoder.h264[encoder_t::REF_FRAMES_RESTRICT] = max_ref_frames_h264.success;
     encoder.h264[encoder_t::PASSED] = true;
 
     if (test_hevc) {
@@ -3069,16 +3614,17 @@ namespace video {
 
         // If H.264 succeeded with max ref frames specified, assume that we can count on
         // HEVC to also succeed with max ref frames specified if HEVC is supported.
-        auto autoselect_hevc = (max_ref_frames_hevc >= 0 || max_ref_frames_h264 >= 0) ?
+        auto autoselect_hevc = (max_ref_frames_hevc.success || max_ref_frames_h264.success) ?
                                  max_ref_frames_hevc :
                                  validate_config(disp, encoder, config_autoselect);
 
         for (auto [validate_flag, encoder_flag] : packet_deficiencies) {
-          encoder.hevc[encoder_flag] = (max_ref_frames_hevc & validate_flag && autoselect_hevc & validate_flag);
+          encoder.hevc[encoder_flag] = (max_ref_frames_hevc.has_flag(validate_flag) && autoselect_hevc.has_flag(validate_flag));
         }
 
-        encoder.hevc[encoder_t::REF_FRAMES_RESTRICT] = max_ref_frames_hevc >= 0;
-        encoder.hevc[encoder_t::PASSED] = max_ref_frames_hevc >= 0 || autoselect_hevc >= 0;
+        encoder.hevc.first_idr_packets_cnt = autoselect_hevc.first_idr_packets_cnt;
+        encoder.hevc[encoder_t::REF_FRAMES_RESTRICT] = max_ref_frames_hevc.success;
+        encoder.hevc[encoder_t::PASSED] = max_ref_frames_hevc.success || autoselect_hevc.success;
       } else {
         BOOST_LOG(info) << "Encoder ["sv << encoder.hevc.name << "] is not supported on this GPU"sv;
         encoder.hevc.capabilities.reset();
@@ -3097,16 +3643,17 @@ namespace video {
 
         // If H.264 succeeded with max ref frames specified, assume that we can count on
         // AV1 to also succeed with max ref frames specified if AV1 is supported.
-        auto autoselect_av1 = (max_ref_frames_av1 >= 0 || max_ref_frames_h264 >= 0) ?
+        auto autoselect_av1 = (max_ref_frames_av1.success || max_ref_frames_h264.success) ?
                                 max_ref_frames_av1 :
                                 validate_config(disp, encoder, config_autoselect);
 
         for (auto [validate_flag, encoder_flag] : packet_deficiencies) {
-          encoder.av1[encoder_flag] = (max_ref_frames_av1 & validate_flag && autoselect_av1 & validate_flag);
+          encoder.av1[encoder_flag] = (max_ref_frames_av1.has_flag(validate_flag) && autoselect_av1.has_flag(validate_flag));
         }
 
-        encoder.av1[encoder_t::REF_FRAMES_RESTRICT] = max_ref_frames_av1 >= 0;
-        encoder.av1[encoder_t::PASSED] = max_ref_frames_av1 >= 0 || autoselect_av1 >= 0;
+        encoder.av1.first_idr_packets_cnt = autoselect_av1.first_idr_packets_cnt;
+        encoder.av1[encoder_t::REF_FRAMES_RESTRICT] = max_ref_frames_av1.success;
+        encoder.av1[encoder_t::PASSED] = max_ref_frames_av1.success || autoselect_av1.success;
       } else {
         BOOST_LOG(info) << "Encoder ["sv << encoder.av1.name << "] is not supported on this GPU"sv;
         encoder.av1.capabilities.reset();
@@ -3119,6 +3666,12 @@ namespace video {
     // Test HDR and YUV444 support
     {
       auto test_yuv444 = [&](auto &flag_map, auto video_format) {
+        // V4L2 does not advertise 4:4:4. Avoid recreating a KMS capture
+        // display just to reject an unsupported format.
+        if (encoder.name == "v4l2m2m"sv && (!(encoder.flags & YUV444_SUPPORT) || !flag_map[encoder_t::PASSED])) {
+          flag_map[encoder_t::YUV444] = false;
+          return;
+        }
         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 1, video_format, 0, 1};
 
         reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
@@ -3133,7 +3686,7 @@ namespace video {
 
         if ((encoder.flags & YUV444_SUPPORT) &&
             disp->is_codec_supported(encoder_codec_name, config) &&
-            validate_config(disp, encoder, config) >= 0) {
+            validate_config(disp, encoder, config).success) {
           flag_map[encoder_t::YUV444] = true;
         } else {
           flag_map[encoder_t::YUV444] = false;
@@ -3141,6 +3694,18 @@ namespace video {
       };
 
       auto test_yuv420_hdr = [&](auto &flag_map, auto video_format) {
+        if (encoder.name == "v4l2m2m"sv && !flag_map[encoder_t::PASSED]) {
+          flag_map[encoder_t::DYNAMIC_RANGE] = false;
+          return;
+        }
+#ifdef __linux__
+        if (encoder.name == "v4l2m2m"sv && config::video.encoder == "v4l2m2m"sv &&
+            config::video.zenith_v4l2_sidecar_sdr_only && t2_sidecar_present()) {
+          flag_map[encoder_t::DYNAMIC_RANGE] = false;
+          BOOST_LOG(info) << "Apple T2 Sidecar SDR-only policy: skipping 10-bit capability probe";
+          return;
+        }
+#endif
         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 0};
 
         reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
@@ -3153,7 +3718,7 @@ namespace video {
 
         auto encoder_codec_name = encoder.codec_from_config(config).name;
 
-        if (disp->is_codec_supported(encoder_codec_name, config) && validate_config(disp, encoder, config) >= 0) {
+        if (disp->is_codec_supported(encoder_codec_name, config) && validate_config(disp, encoder, config).success) {
           flag_map[encoder_t::DYNAMIC_RANGE] = true;
         } else {
           flag_map[encoder_t::DYNAMIC_RANGE] = false;
@@ -3161,6 +3726,10 @@ namespace video {
       };
 
       auto test_yuv444_hdr = [&](auto &flag_map, auto video_format) {
+        if (encoder.name == "v4l2m2m"sv && (!(encoder.flags & YUV444_SUPPORT) || !flag_map[encoder_t::PASSED])) {
+          flag_map[encoder_t::DYNAMIC_RANGE_YUV444] = false;
+          return;
+        }
         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 1};
 
         reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
@@ -3175,7 +3744,7 @@ namespace video {
 
         if ((encoder.flags & YUV444_SUPPORT) &&
             disp->is_codec_supported(encoder_codec_name, config) &&
-            validate_config(disp, encoder, config) >= 0) {
+            validate_config(disp, encoder, config).success) {
           flag_map[encoder_t::DYNAMIC_RANGE_YUV444] = true;
         } else {
           flag_map[encoder_t::DYNAMIC_RANGE_YUV444] = false;
@@ -3213,6 +3782,7 @@ namespace video {
     return probe_missing_display;
   }
 
+
   int probe_encoders() {
     if (!allow_encoder_probing()) {
       // Error already logged
@@ -3222,7 +3792,8 @@ namespace video {
     auto encoder_list = encoders;
 
     // If we already have a good encoder, check to see if another probe is required
-    if (chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration()) {
+    if (chosen_encoder && !(chosen_encoder->flags & ALWAYS_REPROBE) && !platf::needs_encoder_reenumeration() &&
+        !(config::video.encoder == "v4l2m2m" && chosen_encoder->name != "v4l2m2m"sv)) {
       return 0;
     }
 
@@ -3275,7 +3846,37 @@ namespace video {
 
         if (encoder->name == config::video.encoder) {
           // Remove the encoder from the list entirely if it fails validation
-          if (!validate_encoder(*encoder, previous_encoder && previous_encoder != encoder)) {
+          bool valid = false;
+#ifdef __linux__
+          const bool explicit_v4l2 = encoder->name == "v4l2m2m"sv;
+          if (explicit_v4l2) {
+            t2_sidecar_present();
+          }
+          const bool had_sidecar = explicit_v4l2 && t2_sidecar_seen.load();
+#endif
+          valid = validate_encoder(*encoder, previous_encoder && previous_encoder != encoder);
+#ifdef __linux__
+          // A disappearing Sidecar is distinct from an unsupported codec or
+          // missing display. Give its USB function time to reattach before fallback.
+          if (!probe_missing_display && had_sidecar && !t2_sidecar_present()) {
+            // Even a successful SDR validation is stale if the device has disappeared.
+            valid = false;
+            BOOST_LOG(warning) << "Apple T2 Sidecar disappeared during encoder validation; waiting up to 5 seconds for reattachment";
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            while (std::chrono::steady_clock::now() < deadline) {
+              std::this_thread::sleep_for(250ms);
+              if (t2_sidecar_present()) {
+                BOOST_LOG(info) << "Apple T2 Sidecar reattached; retrying encoder validation";
+                valid = validate_encoder(*encoder, false);
+                break;
+              }
+            }
+            if (!valid) {
+              BOOST_LOG(warning) << "Apple T2 Sidecar recovery unsuccessful; continuing encoder fallback";
+            }
+          }
+#endif
+          if (!valid) {
             pos = encoder_list.erase(pos);
             break;
           }
@@ -3396,6 +3997,10 @@ namespace video {
     BOOST_LOG(info);
 
     auto &encoder = *chosen_encoder;
+    if (!config::video.encoder.empty() && encoder.name != config::video.encoder) {
+      BOOST_LOG(warning) << "Configured encoder ["sv << config::video.encoder
+                         << "] unavailable; using fallback ["sv << encoder.name << ']' ;
+    }
 
     last_encoder_probe_supported_ref_frames_invalidation = (encoder.flags & REF_FRAMES_INVALIDATION);
     last_encoder_probe_supported_yuv444_for_codec[0] = encoder.h264[encoder_t::PASSED] &&

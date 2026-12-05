@@ -90,7 +90,7 @@ namespace platf::clipboard {
 
     /// Whether the compositor implements wlr-data-control, which `wl-paste
     /// --watch` needs to observe clipboard changes. KDE, Sway and Hyprland do;
-    /// GNOME/Mutter does not, so those hosts fall back to polling.
+    /// GNOME/Mutter does not; background clipboard access there is unsafe.
     ///
     /// `wl-paste --watch` prints its complaint and still exits 0 on an
     /// unsupported compositor, so probe by checking stderr rather than the
@@ -117,7 +117,7 @@ namespace platf::clipboard {
           std::string line;
           std::getline(err, line);
           if (line.find("data-control") != std::string::npos) {
-            BOOST_LOG(info) << "clipboard: compositor lacks wlr-data-control; polling for changes"sv;
+            BOOST_LOG(info) << "clipboard: compositor lacks wlr-data-control; sync disabled to preserve window focus"sv;
           }
           return false;
         } catch (const std::exception &) {
@@ -192,7 +192,7 @@ namespace platf::clipboard {
 
   bool available() {
     if (is_wayland()) {
-      return !find_tool("wl-paste").empty() && !find_tool("wl-copy").empty();
+      return !find_tool("wl-paste").empty() && !find_tool("wl-copy").empty() && has_data_control();
     }
     if (is_x11()) {
       return !find_tool("xclip").empty();
@@ -237,6 +237,11 @@ namespace platf::clipboard {
   }
 
   bool start_watch(std::function<void()> cb) {
+    // Do not advertise or start focus-stealing clipboard tools on Wayland
+    // without data-control. In particular, never fall back to XWayland polling.
+    if (!available()) {
+      return false;
+    }
     auto &w = watcher();
     if (w.running.exchange(true)) {
       return true;
@@ -273,9 +278,8 @@ namespace platf::clipboard {
       }
     }
 
-    // X11, and Wayland compositors without wlr-data-control (GNOME/Mutter):
-    // poll the clipboard and hash it to spot changes.
-    if (is_wayland() || is_x11()) {
+    // Only native X11 supports background polling without Wayland focus.
+    if (!is_wayland() && is_x11()) {
       w.thread = std::thread([]() {
         std::array<std::uint8_t, SHA256_DIGEST_LENGTH> last {};
         while (watcher().running) {

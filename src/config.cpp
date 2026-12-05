@@ -701,7 +701,14 @@ namespace config {
 
     0,  // max_bitrate
     0,  // minimum_fps_target (0 = framerate)
-    0  // max_fps_target (0 = no cap, honour the client's requested framerate)
+    0,  // max_fps_target (0 = no cap, honour the client's requested framerate)
+    false,  // zenith_vdd_keep_on_disconnect
+    false,  // zenith_pipeline_stats
+    false,  // zenith_v4l2_pacing
+    500,  // zenith_v4l2_keyframe_interval_ms
+    true,  // zenith_v4l2_detach_packets
+    0,  // zenith_v4l2_capture_buffers
+    false  // zenith_v4l2_sidecar_sdr_only
   };
 
   /**
@@ -771,6 +778,7 @@ namespace config {
     .ds5_inputtino_randomize_mac = true,
 
     .keyboard = true,
+    .keyboard_text_layout = "unicode",
     .key_rightalt_to_key_win = false,
     .mouse = true,
     .controller = true,
@@ -1598,6 +1606,13 @@ namespace config {
     int_f(vars, "max_bitrate", video.max_bitrate);
     double_between_f(vars, "minimum_fps_target", video.minimum_fps_target, {0.0, 1000.0});
     double_between_f(vars, "max_fps_target", video.max_fps_target, {0.0, 1000.0});
+    bool_f(vars, "zenith_vdd_keep_on_disconnect", video.zenith_vdd_keep_on_disconnect);
+    bool_f(vars, "zenith_pipeline_stats", video.zenith_pipeline_stats);
+    bool_f(vars, "zenith_v4l2_pacing", video.zenith_v4l2_pacing);
+    int_between_f(vars, "zenith_v4l2_keyframe_interval_ms", video.zenith_v4l2_keyframe_interval_ms, {100, 1000});
+    bool_f(vars, "zenith_v4l2_detach_packets", video.zenith_v4l2_detach_packets);
+    int_between_f(vars, "zenith_v4l2_capture_buffers", video.zenith_v4l2_capture_buffers, {0, 64});
+    bool_f(vars, "zenith_v4l2_sidecar_sdr_only", video.zenith_v4l2_sidecar_sdr_only);
 
     path_f(vars, "pkey", nvhttp.pkey);
     path_f(vars, "cert", nvhttp.cert);
@@ -1709,6 +1724,7 @@ namespace config {
 
     bool_f(vars, "mouse", input.mouse);
     bool_f(vars, "keyboard", input.keyboard);
+    string_restricted_f(vars, "keyboard_text_layout", input.keyboard_text_layout, {"unicode"sv, "us"sv, "it"sv});
     bool_f(vars, "controller", input.controller);
 
     bool_f(vars, "always_send_scancodes", input.always_send_scancodes);
