@@ -105,3 +105,38 @@ SDR-only probing from activating. Hardware enumeration confirms NV12 only.
 Recovery timing and all other encoder settings remain unchanged.
 Identity regression cases cover positive and negative matches; hardware
 reattachment still needs validation.
+
+### Adaptive recovery V2 (experimental)
+
+The optional setting `zenith_v4l2_adaptive_recovery = enabled` is off by
+default. It requires existing V4L2 pacing, explicit v4l2m2m selection,
+an AVCodec session and a detected Linux T2 Sidecar. It does not select
+an encoder, restart hardware, alter resolution, or change the fixed
+policy when disabled. Presence is not a guarantee of device selection
+on mixed-V4L2 systems.
+
+A roughly one-second encode-thread sample compares accepted and
+PTS-matched submission deltas. If at least 20 frames were accepted,
+a forced-keyframe grant occurred, and the deficit reaches the greater
+of three submissions or 5% rounded up, temporarily increase the
+configured keyframe interval by 250ms, capped at 1000ms. Two consecutive
+non-triggering windows restore the base. These are conservative initial
+experiment parameters, not proven optimum values. The first keyframe
+remains immediate. Pending recovery is coalesced, not discarded; repeated
+events cannot move the last-grant timestamp or increase the cap.
+The cooldown bounds eligibility, not blocked capture/codec execution time.
+
+With pipeline stats enabled, one-second recovery lines and a loop-exit
+summary distinguish IDR and reference-invalidation mailbox events observed
+by the encode thread, coalesced events, grants, and accepted/matched deltas.
+Mailbox events are not raw network request counts: upstream mail can
+already coalesce events, and startup/reinit can raise internal IDR events.
+Grants are scheduling decisions, not accepted submissions or successful
+key packets. Existing AVCodec and PTS logs measure those separately.
+A deficit is not proof of a dropped frame, and the policy does not use
+the lifetime outstanding count. Existing shutdown drain remains unchanged.
+
+Validate fixed policy first on the new RPM, then enable adaptive recovery
+and repeat the same workload, client overlay, codec/bitrate and network
+route. Compare output deficits, actual key packets, visible recovery delay
+and cooldown transitions. Revert by setting adaptive recovery to disabled.

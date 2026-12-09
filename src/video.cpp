@@ -2776,10 +2776,31 @@ namespace video {
     const bool paced_v4l2 = config::video.zenith_v4l2_pacing &&
                             encoder.name == "v4l2m2m"sv && config.framerate > 0;
     const auto key_interval = std::chrono::milliseconds {config::video.zenith_v4l2_keyframe_interval_ms};
-    v4l2_pacing_t pacing {config.framerate > 0 ? capture_frame_interval(config) : std::chrono::nanoseconds {0}, key_interval};
+    auto *paced_session = paced_v4l2 ? dynamic_cast<avcodec_encode_session_t *>(session.get()) : nullptr;
+    bool adaptive_v4l2 = false;
+#ifdef __linux__
+    adaptive_v4l2 = paced_session && config::video.zenith_v4l2_adaptive_recovery &&
+                    config::video.encoder == "v4l2m2m"sv && t2_sidecar_present();
+#endif
+    v4l2_pacing_t pacing {config.framerate > 0 ? capture_frame_interval(config) : std::chrono::nanoseconds {0}, key_interval, adaptive_v4l2};
+    const bool measure_recovery = paced_session && config::video.zenith_pipeline_stats;
+    auto recovery_window = std::chrono::steady_clock::now();
+    v4l2_pacing_t::counters_t previous_recovery {};
+    std::uint64_t previous_accepted = 0, previous_matched = 0;
+    auto recovery_summary = util::fail_guard([&]() {
+      if (measure_recovery) {
+        const auto &total = pacing.counters();
+        BOOST_LOG(info) << "Pipeline V4L2 recovery summary: observed IDR events=" << total.idr_events
+                        << ", observed invalidation events=" << total.invalidation_events
+                        << ", coalesced events=" << total.coalesced_events
+                        << ", keyframe grants=" << total.grants
+                        << ", pending at exit=" << pacing.pending_keyframe();
+      }
+    });
     if (paced_v4l2) {
       BOOST_LOG(info) << "V4L2 recovery pacing enabled: target "sv << config.framerate
-                      << "fps, keyframe request interval "sv << key_interval.count() << "ms"sv;
+                      << "fps, keyframe request interval "sv << key_interval.count() << "ms"sv
+                      << ", adaptive=" << adaptive_v4l2;
     }
 
     while (true) {
@@ -2789,7 +2810,7 @@ namespace video {
         if (auto frames = invalidate_ref_frames_events->pop(0ms)) {
           if (paced_v4l2) {
             // This encoder does not support reference-frame invalidation.
-            pacing.request_keyframe();
+            pacing.request_keyframe(true);
           } else {
             session->invalidate_ref_frames(frames->first, frames->second);
           }
@@ -2829,9 +2850,6 @@ namespace video {
         if (auto deadline = pacing.next_submission()) {
           std::this_thread::sleep_until(*deadline);
         }
-        if (pacing.take_keyframe(std::chrono::steady_clock::now())) {
-          session->request_idr_frame();
-        }
       }
 
       // Break out of the encoding loop if any of the following are true:
@@ -2849,7 +2867,11 @@ namespace video {
       }
 
       if (paced_v4l2) {
-        pacing.mark_submission(std::chrono::steady_clock::now());
+        const auto now = std::chrono::steady_clock::now();
+        if (pacing.take_keyframe(now)) {
+          session->request_idr_frame();
+        }
+        pacing.mark_submission(now);
       }
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
@@ -2857,6 +2879,35 @@ namespace video {
       }
 
       session->request_normal_frame();
+
+      if (paced_session && (adaptive_v4l2 || measure_recovery)) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - recovery_window >= 1s) {
+          const auto current = pacing.counters();
+          const auto accepted = paced_session->async_frames.accepted();
+          const auto matched = paced_session->async_frames.matched();
+          const auto delta_accepted = accepted - previous_accepted;
+          const auto delta_matched = matched - previous_matched;
+          const auto delta_grants = current.grants - previous_recovery.grants;
+          pacing.observe_health(delta_accepted, delta_matched, delta_grants);
+          if (measure_recovery) {
+            BOOST_LOG(info) << "Pipeline V4L2 recovery: "
+                            << std::chrono::duration<double>(now - recovery_window).count()
+                            << "s; observed IDR events=" << current.idr_events - previous_recovery.idr_events
+                            << ", observed invalidation events=" << current.invalidation_events - previous_recovery.invalidation_events
+                            << ", coalesced events=" << current.coalesced_events - previous_recovery.coalesced_events
+                            << ", keyframe grants=" << delta_grants
+                            << ", accepted=" << delta_accepted << ", matched=" << delta_matched
+                            << ", effective interval ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(pacing.effective_key_interval()).count()
+                            << ", degraded=" << pacing.degraded()
+                            << ", pending=" << pacing.pending_keyframe();
+          }
+          previous_accepted = accepted;
+          previous_matched = matched;
+          previous_recovery = current;
+          recovery_window = now;
+        }
+      }
 
       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
       // This is useful for KVM switch scenarios where mouse may disappear during streaming

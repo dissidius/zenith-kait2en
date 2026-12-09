@@ -208,6 +208,7 @@ namespace config {
     bool zenith_v4l2_detach_packets;  ///< Copy compressed V4L2 packets before transport to release driver capture buffers.
     int zenith_v4l2_capture_buffers;  ///< Optional capture queue size; zero uses codec default.
     bool zenith_v4l2_sidecar_sdr_only;  ///< Opt in to skipping 10-bit probes on a detected Sidecar with explicit V4L2 selection.
+    bool zenith_v4l2_adaptive_recovery;  ///< Opt-in bounded adaptive cooldown for explicitly selected Sidecar V4L2 pacing.
   };
 
   /**
