@@ -2405,6 +2405,18 @@ namespace stream {
       // If this is the last session, invoke the platform callbacks
       if (--running_sessions == 0) {
         bool revert_display_config {config::video.dd.config_revert_on_disconnect};
+        // Default to restoring the desktop as before. Users may explicitly
+        // retain the VDD to keep fullscreen games alive between connections.
+        // Explicit /cancel still terminates the app and runs its undo commands.
+        if (proc::proc.uses_zenith_vdd()) {
+          if (config::video.zenith_vdd_keep_on_disconnect) {
+            BOOST_LOG(info) << "Last virtual-display stream ended; retaining app and virtual display for resume"sv;
+            revert_display_config = false;
+          } else {
+            BOOST_LOG(info) << "Last virtual-display stream ended; restoring desktop"sv;
+            proc::proc.terminate();
+          }
+        }
         if (proc::proc.running()) {
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
           system_tray::update_tray_pausing(proc::proc.get_last_run_app_name());
