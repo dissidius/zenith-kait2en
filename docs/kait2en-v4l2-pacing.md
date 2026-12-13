@@ -140,3 +140,37 @@ Validate fixed policy first on the new RPM, then enable adaptive recovery
 and repeat the same workload, client overlay, codec/bitrate and network
 route. Compare output deficits, actual key packets, visible recovery delay
 and cooldown transitions. Revert by setting adaptive recovery to disabled.
+
+### Independent encoder investigation
+
+The `tools/t2/independent_encoder.py` diagnostic uses the installed system
+FFmpeg, synthetic NV12 video, real-time 60 fps input, fixed bitrate and a
+long GOP. Each codec is tested with no periodic forced keyframes, then
+500ms and 750ms forced-keyframe schedules. No streaming client, KMS capture,
+game, or network is required. The tool checks the actual selected V4L2
+device in FFmpeg logs and fails closed if not confirmed as Sidecar.
+It stops/restores the active user Zenith service only with explicit
+`--stop-zenith`; quit the stream and save gameplay first.
+It uses an isolated tracefs instance and filters v4l2_qbuf/dqbuf by device
+minor, preserves raw traces, removes its instance, and records errors,
+timestamp counts and trace completeness. If tracing is unavailable,
+`--no-trace` is an explicit reduced diagnostic. No driver, network or
+persistent encoder settings are changed.
+
+Example: `python3 tools/t2/independent_encoder.py --stop-zenith`.
+Default: both codecs, 720p60, 3.428 Mbps, 20 seconds per case.
+The installed FFmpeg may not be the same library build as Zenith, and
+CLI forced-frame scheduling is not an exact copy of Zenith's recovery
+path. This is an isolation experiment, not a streaming performance score.
+Input/output buffer timestamp multisets expose duplicate/missing
+timestamps; drain markers, trace loss and codec packetization need
+inspection before interpreting a difference as a lost frame.
+Driver function-level firmware callback accounting is a later step;
+these tracepoints do not identify firmware status or frame IDs.
+
+With existing pipeline diagnostics enabled, Zenith now emits lifetime
+requested-key vs normal accepted/matched/evicted accounting plus raw
+AVCodec receive counts before first-IDR collection and post-collector
+packet counts. Raw counts exclude shutdown drain (reported separately).
+This preserves the previous timing and recovery policy. Requested-key
+classification is by submitted frame flag, not proof of IDR production.

@@ -95,3 +95,20 @@ TEST(AsyncFrameTracker, LifetimeAccountingSeparatesEvictionAndOutstanding) {
   EXPECT_EQ(tracker.matched(), 1U);
   EXPECT_EQ(tracker.accepted(), tracker.matched() + tracker.evicted() + tracker.outstanding());
 }
+
+TEST(AsyncFrameTracker, SeparatesRequestedKeyAndNormalLifetimeAccounting) {
+  video::async_frame_tracker_t tracker;
+  const auto now = video::async_frame_tracker_t::clock::time_point {};
+  tracker.submit({0, true, now});
+  tracker.submit({1, false, now});
+  for (std::size_t i = 2; i <= tracker.capacity; ++i) {
+    tracker.submit({static_cast<std::int64_t>(i), i == 2, now});
+  }
+  EXPECT_EQ(tracker.accepted_keys(), 2U);
+  EXPECT_EQ(tracker.evicted_keys(), 1U);
+  ASSERT_TRUE(tracker.match(2));
+  ASSERT_TRUE(tracker.match(1));
+  EXPECT_EQ(tracker.matched_keys(), 1U);
+  EXPECT_EQ(tracker.accepted_keys() - tracker.matched_keys() - tracker.evicted_keys(), 0U);
+  EXPECT_EQ(tracker.matched() - tracker.matched_keys(), 1U);
+}

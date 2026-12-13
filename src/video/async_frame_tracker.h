@@ -28,8 +28,10 @@ namespace video {
     // frame: codec packetization can yield multiple packets or omit PTS.
     bool submit(submission_t submission) {
       ++accepted_;
+      accepted_keys_ += submission.key_requested;
       const bool evicted = outstanding_.size() >= capacity;
       if (evicted) {
+        evicted_keys_ += outstanding_.front().key_requested;
         outstanding_.pop_front();
         ++evicted_;
       }
@@ -46,6 +48,7 @@ namespace video {
       const auto submission = *it;
       outstanding_.erase(it);
       ++matched_;
+      matched_keys_ += submission.key_requested;
       return submission;
     }
 
@@ -53,6 +56,9 @@ namespace video {
     std::uint64_t accepted() const { return accepted_; }
     std::uint64_t matched() const { return matched_; }
     std::uint64_t evicted() const { return evicted_; }
+    std::uint64_t accepted_keys() const { return accepted_keys_; }
+    std::uint64_t matched_keys() const { return matched_keys_; }
+    std::uint64_t evicted_keys() const { return evicted_keys_; }
 
     // Diagnostic only: do not discard a timestamp just because its packet is
     // late. Keep the bounded correlation table and report age separately.
@@ -76,5 +82,6 @@ namespace video {
   private:
     std::deque<submission_t> outstanding_;
     std::uint64_t accepted_ {}, matched_ {}, evicted_ {};
+    std::uint64_t accepted_keys_ {}, matched_keys_ {}, evicted_keys_ {};
   };
 }  // namespace video

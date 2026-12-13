@@ -506,6 +506,21 @@ namespace video {
                         << ", oldest outstanding ms="sv << std::chrono::duration<double, std::milli>(age.oldest).count()
                         << ", drain reached EOF="sv << (drain_status == AVERROR_EOF)
                         << ", drain status="sv << drain_status;
+        BOOST_LOG(info) << "Pipeline V4L2 key accounting: accepted requested keys="sv << async_frames.accepted_keys()
+                        << ", matched requested keys including drain="sv << async_frames.matched_keys()
+                        << ", evicted requested keys="sv << async_frames.evicted_keys()
+                        << ", remaining requested keys="sv << async_frames.accepted_keys() - async_frames.matched_keys() - async_frames.evicted_keys()
+                        << ", accepted normal="sv << async_frames.accepted() - async_frames.accepted_keys()
+                        << ", matched normal including drain="sv << async_frames.matched() - async_frames.matched_keys();
+        BOOST_LOG(info) << "Pipeline V4L2 raw summary: receive packets="sv << raw_output.packets
+                        << ", key packets="sv << raw_output.keys
+                        << ", no PTS="sv << raw_output.no_pts
+                        << ", zero size="sv << raw_output.empty
+                        << ", first-IDR stashed="sv << raw_output.stashed
+                        << ", post-collector packets="sv << raw_output.forwarded
+                        << ", receive EAGAIN="sv << raw_output.again
+                        << ", receive EOF="sv << raw_output.eof
+                        << ", drain packets="sv << drain_packets;
       }
 
       // Order matters here because the context relies on the hwdevice still being valid
@@ -532,6 +547,7 @@ namespace video {
       packets_needed = std::move(other.packets_needed);
       pipeline_stats = {};
       async_frames = {};
+      raw_output = {};
 
       return *this;
     }
@@ -623,6 +639,9 @@ namespace video {
       double packet_ms {}, packet_max_ms {};
     } pipeline_stats;
     async_frame_tracker_t async_frames;
+    struct {
+      std::uint64_t packets {}, keys {}, no_pts {}, empty {}, stashed {}, forwarded {}, again {}, eof {};
+    } raw_output;
   };
 
   /**
@@ -2105,6 +2124,18 @@ namespace video {
       auto &av_packet = packet.get()->av_packet;
 
       ret = avcodec_receive_packet(ctx.get(), av_packet);
+      if (measure && track_async) {
+        if (ret == 0) {
+          ++session.raw_output.packets;
+          session.raw_output.keys += (av_packet->flags & AV_PKT_FLAG_KEY) != 0;
+          session.raw_output.no_pts += av_packet->pts == AV_NOPTS_VALUE;
+          session.raw_output.empty += av_packet->size == 0;
+        } else if (ret == AVERROR(EAGAIN)) {
+          ++session.raw_output.again;
+        } else if (ret == AVERROR_EOF) {
+          ++session.raw_output.eof;
+        }
+      }
       if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
         return 0;
       } else if (ret < 0) {
@@ -2124,7 +2155,13 @@ namespace video {
         return -1;
       }
       if (collection_status > 0) {
+        if (measure && track_async) {
+          ++session.raw_output.stashed;
+        }
         continue;
+      }
+      if (measure && track_async) {
+        ++session.raw_output.forwarded;
       }
 
       const bool key_packet = (av_packet->flags & AV_PKT_FLAG_KEY) != 0;
